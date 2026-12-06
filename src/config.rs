@@ -1,7 +1,5 @@
-//! The settings window, opened from Screen Saver Settings. Windows version of
-//! the options sheet in Settings.swift: its three options plus the frame
-//! rate, the colors and the character size, saved as soon as they change,
-//! and a Done button.
+//! The settings window, opened from Screen Saver Settings. Options are saved
+//! as soon as they change.
 //!
 //! Drawn with Direct2D in a dark theme. Mouse, Tab and Shift+Tab, Up and
 //! Down between items, Left and Right (Home, End, Page Up, Page Down) on the
@@ -42,7 +40,7 @@ const TRACK_R: f32 = 356.0;
 const ROW_TOP: f32 = 66.0;
 const ROW_H: f32 = 36.0;
 /// The option rows, top to bottom.
-const ROWS: [Item; 6] = [Item::Music, Item::Volume, Item::Status, Item::Rate, Item::Colors, Item::Size];
+const ROWS: [Item; 7] = [Item::Music, Item::Volume, Item::Status, Item::Rate, Item::Colors, Item::Size, Item::Camera];
 const H: f32 = ROW_TOP + ROW_H * ROWS.len() as f32 + 72.0;
 
 // Catppuccin Mocha, with the clownfish's orange as the accent
@@ -67,10 +65,12 @@ enum Item {
     Rate,
     Colors,
     Size,
+    Camera,
     Done,
 }
 
-const ORDER: [Item; 7] = [Item::Music, Item::Volume, Item::Status, Item::Rate, Item::Colors, Item::Size, Item::Done];
+const ORDER: [Item; 8] =
+    [Item::Music, Item::Volume, Item::Status, Item::Rate, Item::Colors, Item::Size, Item::Camera, Item::Done];
 
 fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: l, top: t, right: r, bottom: b }
@@ -326,6 +326,10 @@ impl Ui {
                 self.s.status_line = !self.s.status_line;
                 self.save();
             }
+            Item::Camera => {
+                self.s.camera = !self.s.camera;
+                self.save();
+            }
             Item::Rate | Item::Colors => {
                 let (i, n) = self.choice(item);
                 self.choose(item, (i + 1) % n);
@@ -484,6 +488,7 @@ impl Ui {
         for (item, label, on) in [
             (Item::Music, "Play ambient music", self.s.music),
             (Item::Status, "Show the status line", self.s.status_line),
+            (Item::Camera, "Use the camera to react to movement", self.s.camera),
         ] {
             let r = row(item);
             let y = mid(&r);
@@ -512,7 +517,11 @@ impl Ui {
                 fill(b, 4.0, rgb(SURFACE0));
                 stroke(b, 4.0, rgb(if hot { OVERLAY1 } else { SURFACE2 }), 1.5);
             }
-            text(label, &f.body, rect(PAD + 30.0, r.top, TRACK_R, r.bottom), rgb(TEXT));
+            let label_bottom = if item == Item::Camera { y + 2.0 } else { r.bottom };
+            text(label, &f.body, rect(PAD + 30.0, r.top, W - PAD, label_bottom), rgb(TEXT));
+            if item == Item::Camera {
+                text("Video stays on this PC", &f.small, rect(PAD + 30.0, y + 2.0, W - PAD, r.bottom), rgb(SUBTEXT));
+            }
         }
 
         // sliders

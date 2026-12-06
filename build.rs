@@ -12,6 +12,12 @@ fn main() {
     let mut parts: Vec<u32> = version.split(['.', '-', '+']).take(3).map(|p| p.parse().unwrap_or(0)).collect();
     parts.resize(4, 0);
     let num = format!("VERSION_NUM={},{},{},{}", parts[0], parts[1], parts[2], parts[3]);
-    let text = format!("VERSION_STR=\"{version}\"");
+    let text = if cfg!(all(windows, target_env = "gnu")) {
+        // embed-resource selects windres on a Windows GNU build host.
+        // windres passes the definition through another command line.
+        format!("VERSION_STR=\\\"{version}\\\"")
+    } else {
+        format!("VERSION_STR=\"{version}\"")
+    };
     embed_resource::compile_for("res/AsciiReef.rc", ["AsciiReef"], [num, text]).manifest_required().unwrap();
 }

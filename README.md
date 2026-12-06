@@ -12,7 +12,7 @@
 
 A Windows port of [ASCII Reef](https://github.com/a0s/ascii-reef), the macOS screen saver created by [a0s](https://github.com/a0s). A clownfish lives in a sea anemone, all of it drawn in text characters, while a slow underwater ambient loop plays. The fish, the anemone, the way characters are picked and the music are all a0s's design.
 
-Nothing in it is a video. The fish and the anemone are simulated every frame, drawn into a grid of character cells and put on screen with Direct3D 11, so the fish never swims the same way twice. Now and then it comes right up to the glass, looks at you for a few seconds and swims back. With several monitors, each one gets its own fish.
+Nothing in it is a video. The fish and the anemone are simulated every frame, drawn into a grid of character cells and put on screen with Direct3D 11, so the fish never swims the same way twice. Now and then it comes right up to the glass, looks at you for a few seconds and swims back. In full screen, adjacent displays share a reef and one fish can swim from one screen to the next. With stacked displays, the reef is rooted on the lower screen and a few strands reach into the upper one.
 
 <p align="center">
   <img src="docs/screenshot.png" width="820" alt="The fish close to the screen, side on, in front of the anemone">
@@ -23,6 +23,8 @@ Nothing in it is a video. The fish and the anemone are simulated every frame, dr
 Download `AsciiReef-Setup-1.0.0.exe` from the [latest release](https://github.com/SysAdminDoc/ascii-reef/releases/latest) and run it. It copies `AsciiReef.scr` into `C:\Windows\System32`, where Windows looks for screen savers, and opens Screen Saver Settings with ASCII Reef already picked. It also puts `AsciiReef.exe` in `C:\Program Files\ASCII Reef` for the [live wallpaper](#live-wallpaper), with an **ASCII Reef wallpaper** shortcut in the Start menu. The installer isn't signed, so SmartScreen may stop it the first time. Click **More info**, then **Run anyway**.
 
 You can skip the installer, too. Download `AsciiReef.scr` from the same release (`AsciiReef-arm64.scr` on a Snapdragon or other ARM PC), right-click it and choose **Install**.
+
+The camera interactions are available in a [build from this fork](#build).
 
 It needs 64-bit Windows 10 or 11 on an Intel, AMD or ARM processor. The installer picks the native build for your PC. To remove it, uninstall **ASCII Reef** in **Settings → Apps → Installed apps**. If it was your screen saver, Windows goes back to having none. A running wallpaper closes, and it won't start with Windows anymore.
 
@@ -40,6 +42,7 @@ Open **Settings → Personalization → Lock screen** and click **Screen saver**
 - **Frame rate.** 30 frames per second by default, or 60 for smoother motion at the cost of more power. The fish moves at the same speed either way. The preview box stays at 30.
 - **Colors.** The reef's own colors, or the whole picture in one phosphor color (green, amber or white) like an old terminal.
 - **Character size.** At 100% a landscape screen gets about 60 rows of text, whatever its resolution. Go up to 200% for fewer, bigger characters, or down to 50% for finer detail on a large monitor. Characters never get narrower than 4 pixels, so on a small screen the lowest settings can look the same.
+- **Use the camera to react to movement.** Off by default. As you pass, the fish follows with its eyes and sometimes swims up to greet you. A sudden close movement makes it dart away. The camera runs during the full-screen saver or the `/w` test window. Windows and the camera control the camera light. Frames are processed in memory on your PC and are never saved or sent. The reef keeps animating normally if the camera is unavailable.
 
 <p align="center">
   <img src="docs/settings.png" width="440" alt="ASCII Reef settings: Play ambient music on, volume at 60 percent, Show the status line on, frame rate 30 fps, Reef colors, character size 100 percent, and a Done button">
@@ -48,6 +51,12 @@ Open **Settings → Personalization → Lock screen** and click **Screen saver**
 They're saved for your user account under `HKEY_CURRENT_USER\Software\AsciiReef` and apply the next time the screen saver starts. The live wallpaper picks them up right away. The window works from the keyboard as well (Tab, the arrow keys, Space, Enter and Escape).
 
 On a laptop running on battery, ASCII Reef draws 15 frames per second and leaves the music off, whatever the settings say. Both come back when you plug it in. The environment variable `ASCIIREEF_BATTERY=1` saves power the same way on mains power, and `0` keeps your settings on battery too.
+
+## Feed the fish
+
+With camera interaction on, hold your thumb and index finger together near the top of the camera's view for about half a second. Keep both fingertips in view. When the fish looks up, separate your fingers to drop a few flakes. The fish swims over to eat them. Give it a moment before offering more.
+
+After a few calm encounters in the same session, the fish comes over more readily. Hand tracking uses the models embedded in the saver and Windows Machine Learning. If the hand models are unavailable, the fish can still react to movement.
 
 ## Live wallpaper
 
@@ -76,6 +85,7 @@ Characters are picked the way you'd pick them by hand. A filled surface takes a 
 | `src/scene.rs` | Light shafts, sand, drifting specks, bubbles and sea fans, plus the step that turns shaded cells into characters. |
 | `src/gpu.rs`, `src/shader.hlsl` | One full-screen Direct3D 11 pass that looks each pixel up in a DirectWrite glyph atlas (`src/atlas.rs`) and adds a soft glow. A phosphor color is applied there too. |
 | `src/saver.rs` | The screen saver itself: every monitor, the preview box, and the frame loop. |
+| `src/camera.rs`, `src/hand.rs`, `src/gesture.rs` | Webcam motion, hand landmarks and the pinch-and-release gesture. |
 | `src/wallpaper.rs` | The live wallpaper. It finds the window behind the desktop icons, runs the tray icon and Start with Windows, and notices covered monitors. |
 | `src/config.rs` | The settings window. |
 

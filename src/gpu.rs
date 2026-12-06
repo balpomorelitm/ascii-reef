@@ -287,8 +287,16 @@ pub fn cell_width(w: u32, h: u32, scale: f64, size: f64) -> u32 {
     ((cw_pt * s * size).round() as u32).max(least)
 }
 
-/// The character grid for one target: cell size, layout and the textures
-/// that go with them.
+/// The rectangle of the canvas to draw in a window, in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewport {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// The character grid and its textures for a single window or a shared canvas.
 pub struct Grid {
     pub cell_w: u32,
     pub cell_h: u32,
@@ -339,6 +347,16 @@ impl Grid {
         }
     }
 
+    /// The continuous grid row at a physical canvas coordinate.
+    pub fn row_at(&self, y: i32) -> f32 {
+        (y as f32 - self.origin_y) / self.cell_h.max(1) as f32
+    }
+
+    /// The continuous grid column at a physical canvas coordinate.
+    pub fn column_at(&self, x: i32) -> f32 {
+        (x as f32 - self.origin_x) / self.cell_w.max(1) as f32
+    }
+
     /// Choose a cell size for a target of the given size in pixels and build
     /// the atlas for it. `scale` is the display scale (1.0 at 96 dpi) and
     /// `size` the character size setting (0.5 to 2.0, 1.0 for about 60 rows).
@@ -348,44 +366,91 @@ impl Grid {
             return Ok(false);
         }
         let size = if size.is_finite() { size.clamp(0.5, 2.0) } else { 1.0 };
-        if w == self.target_w && h == self.target_h && size == self.size && self.atlas.is_some() {
+        let changed = size != self.size;
+        let rebuilt = self.layout_canvas(gpu, w, h, cell_width(w, h, scale, size))?;
+        self.size = size;
+        Ok(changed || rebuilt)
+    }
+
+    /// Lay out a shared canvas at a cell width chosen for its displays.
+    pub fn layout_canvas(&mut self, gpu: &Gpu, w: u32, h: u32, cell_w: u32) -> Result<bool> {
+        if w < 16 || h < 16 {
             return Ok(false);
         }
-        self.target_w = w;
-        self.target_h = h;
-        self.size = size;
+        let cw = cell_w.max(1);
+        if w == self.target_w && h == self.target_h && cw == self.cell_w && self.atlas.is_some() {
+            return Ok(false);
+        }
         let (wf, hf) = (w as f64, h as f64);
-        let cw = cell_width(w, h, scale, size);
         let ch = cw * 2;
-        let changed = cw != self.cell_w || self.atlas.is_none();
-        self.cell_w = cw;
-        self.cell_h = ch;
-        self.cols = (wf / cw as f64).ceil() as usize;
-        self.rows = (hf / ch as f64).ceil() as usize;
-        self.origin_x = ((wf - (self.cols as f64 * cw as f64)) / 2.0).round() as f32;
-        self.origin_y = ((hf - (self.rows as f64 * ch as f64)) / 2.0).round() as f32;
-        if changed {
+        let cols = (wf / cw as f64).ceil() as usize;
+        let rows = (hf / ch as f64).ceil() as usize;
+        let bind = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        let cells = gpu.texture(cols as u32, rows as u32, DXGI_FORMAT_R8G8B8A8_UNORM, bind)?;
+        let glow = gpu.texture(cols as u32, rows as u32, DXGI_FORMAT_R8G8B8A8_UNORM, bind)?;
+        let (cells_view, glow_view) = (gpu.srv(&cells)?, gpu.srv(&glow)?);
+        if cw != self.cell_w || self.atlas.is_none() {
             let (srv, font) = atlas::make(gpu, cw, ch)?;
             self.atlas = Some(srv);
             self.font = font;
         }
-        let bind = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-        let ct = gpu.texture(self.cols as u32, self.rows as u32, DXGI_FORMAT_R8G8B8A8_UNORM, bind)?;
-        let gt = gpu.texture(self.cols as u32, self.rows as u32, DXGI_FORMAT_R8G8B8A8_UNORM, bind)?;
-        self.cells = Some((ct.clone(), gpu.srv(&ct)?));
-        self.glow = Some((gt.clone(), gpu.srv(&gt)?));
+        self.target_w = w;
+        self.target_h = h;
+        self.cell_w = cw;
+        self.cell_h = ch;
+        self.cols = cols;
+        self.rows = rows;
+        self.origin_x = ((wf - (cols as f64 * cw as f64)) / 2.0).round() as f32;
+        self.origin_y = ((hf - (rows as f64 * ch as f64)) / 2.0).round() as f32;
+        self.cells = Some((cells, cells_view));
+        self.glow = Some((glow, glow_view));
         Ok(true)
+    }
+
+    /// Upload a frame once for all of the canvas's views.
+    pub fn upload_frame(&self, gpu: &Gpu, scene: &ReefScene) -> bool {
+        let (Some((cells, _)), Some((glow, _))) = (&self.cells, &self.glow) else {
+            return false;
+        };
+        let len = self.cols * self.rows * 4;
+        if scene.cols != self.cols || scene.rows != self.rows || scene.cells.len() != len || scene.glow.len() != len {
+            return false;
+        }
+        let pitch = (self.cols * 4) as u32;
+        unsafe {
+            gpu.ctx.UpdateSubresource(cells, 0, None, scene.cells.as_ptr() as *const c_void, pitch, 0);
+            gpu.ctx.UpdateSubresource(glow, 0, None, scene.glow.as_ptr() as *const c_void, pitch, 0);
+        }
+        true
     }
 
     /// Draw one frame of `scene`, which must have been built for this grid.
     pub fn draw(&self, gpu: &Gpu, scene: &ReefScene, theme: Theme, rtv: &ID3D11RenderTargetView) -> bool {
-        let (Some(atlas), Some((ct, cs)), Some((gt, gs))) = (&self.atlas, &self.cells, &self.glow) else {
+        self.upload_frame(gpu, scene)
+            && self.draw_cropped(
+                gpu,
+                scene.time,
+                theme,
+                rtv,
+                Viewport { x: 0, y: 0, w: self.target_w, h: self.target_h },
+            )
+    }
+
+    /// Draw the selected rectangle of the uploaded frame into a local target.
+    pub fn draw_cropped(
+        &self,
+        gpu: &Gpu,
+        time: f32,
+        theme: Theme,
+        rtv: &ID3D11RenderTargetView,
+        viewport: Viewport,
+    ) -> bool {
+        let (Some(atlas), Some((_, cells)), Some((_, glow))) = (&self.atlas, &self.cells, &self.glow) else {
             return false;
         };
-        if scene.cols != self.cols || scene.rows != self.rows {
+        if viewport.w == 0 || viewport.h == 0 {
             return false;
         }
-        let pitch = (self.cols * 4) as u32;
         let tint = theme.tint();
         let u: [f32; 16] = [
             self.origin_x,
@@ -396,10 +461,10 @@ impl Grid {
             self.rows as f32,
             self.target_w as f32,
             self.target_h as f32,
-            scene.time,
+            time,
             GLOW,
-            0.0,
-            0.0,
+            viewport.x as f32,
+            viewport.y as f32,
             tint[0],
             tint[1],
             tint[2],
@@ -407,15 +472,13 @@ impl Grid {
         ];
         let ctx = &gpu.ctx;
         unsafe {
-            ctx.UpdateSubresource(ct, 0, None, scene.cells.as_ptr() as *const c_void, pitch, 0);
-            ctx.UpdateSubresource(gt, 0, None, scene.glow.as_ptr() as *const c_void, pitch, 0);
             ctx.UpdateSubresource(&gpu.uniforms, 0, None, u.as_ptr() as *const c_void, 0, 0);
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             let vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
-                Width: self.target_w as f32,
-                Height: self.target_h as f32,
+                Width: viewport.w as f32,
+                Height: viewport.h as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
@@ -428,7 +491,7 @@ impl Grid {
             ctx.VSSetShader(&gpu.vs, None);
             ctx.PSSetShader(&gpu.ps, None);
             ctx.PSSetConstantBuffers(0, Some(&[Some(gpu.uniforms.clone())]));
-            ctx.PSSetShaderResources(0, Some(&[Some(cs.clone()), Some(atlas.clone()), Some(gs.clone())]));
+            ctx.PSSetShaderResources(0, Some(&[Some(cells.clone()), Some(atlas.clone()), Some(glow.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(gpu.sampler.clone())]));
             ctx.Draw(3, 0);
         }
@@ -579,5 +642,38 @@ mod tests {
         assert_eq!(cell_width(152, 112, 1.0, 1.5), 6);
         assert_eq!(cell_width(152, 112, 1.0, 2.0), 8);
         assert_eq!(cell_width(152, 112, 1.25, 2.0), 8);
+    }
+
+    #[test]
+    fn canvas_crops_match_the_full_frame_pixel_for_pixel() {
+        let gpu = Gpu::new(true).unwrap();
+        let mut grid = Grid::new();
+        let (width, height) = (337, 237);
+        assert!(grid.layout_canvas(&gpu, width, height, 5).unwrap());
+        assert!(!grid.layout_canvas(&gpu, width, height, 5).unwrap());
+        assert!((grid.row_at(112) - 11.4).abs() < 1e-6);
+        assert!((grid.column_at(23) - 5.0).abs() < 1e-6);
+        let mut scene = ReefScene::new(grid.cols, grid.rows, grid.cell_aspect(), 7);
+        scene.render();
+        let full = Offscreen::new(&gpu, width, height).unwrap();
+        assert!(grid.draw(&gpu, &scene, Theme::Reef, full.rtv()));
+        let full_pixels = full.read(&gpu).unwrap();
+
+        assert!(grid.upload_frame(&gpu, &scene));
+        for viewport in [Viewport { x: 23, y: 0, w: 288, h: 112 }, Viewport { x: -3, y: 112, w: 346, h: 129 }] {
+            let crop = Offscreen::new(&gpu, viewport.w, viewport.h).unwrap();
+            assert!(grid.draw_cropped(&gpu, scene.time, Theme::Reef, crop.rtv(), viewport));
+            let pixels = crop.read(&gpu).unwrap();
+            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+                let x = index as i32 % viewport.w as i32 + viewport.x;
+                let y = index as i32 / viewport.w as i32 + viewport.y;
+                if (0..width as i32).contains(&x) && (0..height as i32).contains(&y) {
+                    let offset = (y as usize * width as usize + x as usize) * 4;
+                    assert_eq!(pixel, &full_pixels[offset..offset + 4], "pixel at ({x}, {y})");
+                } else {
+                    assert_eq!(pixel, &[6, 3, 2, 255], "pixel outside the canvas at ({x}, {y})");
+                }
+            }
+        }
     }
 }

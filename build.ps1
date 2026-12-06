@@ -76,6 +76,9 @@ foreach ($t in $targets) {
     Write-Host "built $scr"
 }
 
+Copy-Item -LiteralPath (Join-Path $root 'NOTICE') -Destination (Join-Path $dist 'NOTICE.txt')
+Copy-Item -LiteralPath (Join-Path $root 'assets\hand-tracking\LICENSE') -Destination (Join-Path $dist 'Hand-Tracking-LICENSE.txt')
+
 if (-not $NoInstaller) {
     $candidates = @(
         $env:ISCC,

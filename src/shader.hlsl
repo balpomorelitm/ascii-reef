@@ -6,10 +6,10 @@ cbuffer Uniforms : register(b0) {
     float ox, oy;      // top-left corner of the grid, pixels
     float cw, ch;      // cell size, pixels
     float gw, gh;      // grid size, cells
-    float rw, rh;      // target size, pixels
+    float rw, rh;      // canvas size, pixels
     float time;
     float glowAmount;
-    float pad0, pad1;
+    float sx, sy;      // target's origin in the shared canvas, pixels
     float4 tint;       // rgb and 1 for one phosphor color, all 0 for the reef's own
 };
 
@@ -24,7 +24,10 @@ float4 vs_main(uint vid : SV_VertexID) : SV_Position {
 }
 
 float4 ps_main(float4 pos : SV_Position) : SV_Target {
-    float2 frag = pos.xy;
+    float2 frag = pos.xy + float2(sx, sy);
+    if (any(frag < 0.0) || any(frag >= float2(rw, rh))) {
+        return float4(0.008, 0.012, 0.024, 1.0);
+    }
     float2 uv = frag / float2(rw, rh);
 
     // deep water: a little lighter where the light comes in

@@ -1,6 +1,4 @@
 //! What the user can change in Settings: HKCU\Software\AsciiReef.
-//! The original macOS saver's three options and defaults, plus the frame
-//! rate, the colors and the character size.
 
 use ascii_reef::gpu::Theme;
 
@@ -20,6 +18,8 @@ pub struct Settings {
     pub volume: u32,
     /// the status line in the top left corner
     pub status_line: bool,
+    /// use the webcam for interaction while the screen saver draws
+    pub camera: bool,
     /// frames per second, one of FRAME_RATES
     pub frame_rate: u32,
     pub theme: Theme,
@@ -50,7 +50,15 @@ pub fn frame_rate_from(v: u32) -> u32 {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { music: true, volume: 60, status_line: true, frame_rate: 30, theme: Theme::Reef, char_size: 100 }
+        Settings {
+            music: true,
+            volume: 60,
+            status_line: true,
+            camera: false,
+            frame_rate: 30,
+            theme: Theme::Reef,
+            char_size: 100,
+        }
     }
 }
 
@@ -78,6 +86,7 @@ impl Settings {
             music: read_dword(w!("Music")).map_or(d.music, |v| v != 0),
             volume: read_dword(w!("Volume")).map_or(d.volume, |v| v.min(100)),
             status_line: read_dword(w!("StatusLine")).map_or(d.status_line, |v| v != 0),
+            camera: read_dword(w!("Camera")).map_or(d.camera, |v| v != 0),
             frame_rate: read_dword(w!("FrameRate")).map_or(d.frame_rate, frame_rate_from),
             theme: read_dword(w!("Theme")).map_or(d.theme, Theme::from_index),
             char_size: read_dword(w!("CharSize")).map_or(d.char_size, char_size_from),
@@ -109,6 +118,7 @@ impl Settings {
             (w!("Music"), self.music as u32),
             (w!("Volume"), self.volume.min(100)),
             (w!("StatusLine"), self.status_line as u32),
+            (w!("Camera"), self.camera as u32),
             (w!("FrameRate"), frame_rate_from(self.frame_rate)),
             (w!("Theme"), self.theme.index()),
             (w!("CharSize"), char_size_from(self.char_size)),
@@ -130,6 +140,11 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_requires_opt_in() {
+        assert!(!Settings::default().camera);
+    }
 
     #[test]
     fn frame_rate_snaps_to_a_choice() {

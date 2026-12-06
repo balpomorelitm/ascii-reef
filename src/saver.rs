@@ -1,6 +1,6 @@
 //! The screen saver itself. Windows version of AsciiReefView.swift:
 //!
-//!   /s          full screen, one window and one fish per monitor, with music
+//!   /s          full screen across the monitors, with music
 //!   /p          inside the little preview box of the Screen Saver Settings dialog
 //!   /w          in an ordinary window, for working on it
 //!   /wallpaper  behind the desktop icons, with a tray icon (wallpaper.rs)
@@ -39,9 +39,10 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use ascii_reef::gpu::{Gpu, Grid, WindowTarget};
+use ascii_reef::gpu::{cell_width, Gpu, Grid, Viewport, WindowTarget};
 use ascii_reef::ReefScene;
 
+use crate::camera::{Camera, Interaction};
 use crate::log;
 use crate::music::Music;
 use crate::settings::Settings;
@@ -66,6 +67,8 @@ const BATTERY_FPS: u32 = 15;
 /// slots: a frame that takes a quarter second still moves in real time, with
 /// room to spare for the rounding.
 const MAX_CATCH_UP: f64 = 0.3;
+/// Limit the rasterization work for unusually large or offset multi-monitor canvases.
+const MAX_CANVAS_CELLS: f64 = 180_000.0;
 
 /// What the window procedure tells the loop.
 struct Flags {
@@ -300,6 +303,17 @@ fn move_scene(scene: &mut ReefScene, step: f32, steps: u32) {
     }
 }
 
+fn render_scene(scene: &mut ReefScene, step: f32, steps: u32, interaction: &Interaction, food: Option<f32>) {
+    let motion = interaction.motion;
+    scene.set_viewer_motion(motion.active.then_some((motion.x, motion.y)), motion.startle);
+    scene.show_pinched_hand(interaction.gesture.pinched);
+    if let Some(x) = food {
+        scene.offer_food(x);
+    }
+    move_scene(scene, step, steps);
+    scene.render();
+}
+
 fn random_seed(salt: u64) -> u64 {
     // same range as the Swift version: 1...UInt64.max >> 1
     (random_u64(salt) >> 1).max(1)
@@ -313,7 +327,7 @@ struct View {
     frames: u64,
     /// the monitor's DPI when the window can't tell (0: ask the window)
     dpi: u32,
-    /// the monitor, in screen coordinates (wallpaper)
+    /// the monitor, in physical screen coordinates (full screen or wallpaper)
     screen: RECT,
     /// hidden behind a maximized or full-screen window, so not drawn
     covered: bool,
@@ -332,13 +346,114 @@ impl View {
             covered: false,
         }
     }
+
+    fn prepare_target(&mut self, gpu: &Gpu) -> Result<Option<(u32, u32)>> {
+        if self.covered {
+            return Ok(None);
+        }
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_err() {
+            return Ok(None);
+        }
+        let (w, h) = ((rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32);
+        if w < 16 || h < 16 {
+            return Ok(None);
+        }
+        match &mut self.target {
+            Some(target) => target.resize(gpu, w, h)?,
+            None => self.target = Some(WindowTarget::new(gpu, self.hwnd, w, h)?),
+        }
+        Ok(Some((w, h)))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CanvasLayout {
+    bounds: RECT,
+    reference: RECT,
+    top: RECT,
+    seam: Option<i32>,
+}
+
+impl CanvasLayout {
+    fn from_monitors(monitors: &[RECT]) -> Option<Self> {
+        let [first, _, ..] = monitors else { return None };
+        let area = |r: &RECT| i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+        let bounds = monitors.iter().fold(*first, |r, m| RECT {
+            left: r.left.min(m.left),
+            top: r.top.min(m.top),
+            right: r.right.max(m.right),
+            bottom: r.bottom.max(m.bottom),
+        });
+
+        // Disconnected displays keep separate reefs so the fish doesn't have
+        // to disappear into an unviewable gap between them.
+        let mut reached = vec![false; monitors.len()];
+        let mut open = vec![0];
+        reached[0] = true;
+        while let Some(i) = open.pop() {
+            let a = monitors[i];
+            for (j, b) in monitors.iter().enumerate() {
+                let x = a.right.min(b.right) - a.left.max(b.left);
+                let y = a.bottom.min(b.bottom) - a.top.max(b.top);
+                if !reached[j] && (x > 0 && y >= 0 || y > 0 && x >= 0) {
+                    reached[j] = true;
+                    open.push(j);
+                }
+            }
+        }
+        if !reached.into_iter().all(|r| r) {
+            return None;
+        }
+
+        let bottom = *monitors.iter().filter(|m| m.bottom == bounds.bottom).max_by_key(|m| area(m))?;
+        let top = *monitors.iter().filter(|m| m.top == bounds.top).min_by_key(|m| m.left)?;
+        let stacked =
+            monitors.iter().any(|m| m.bottom == bottom.top && m.right.min(bottom.right) > m.left.max(bottom.left));
+        let reference = if stacked { bottom } else { *monitors.iter().max_by_key(|m| area(m))? };
+        let seam = stacked.then_some(bottom.top - bounds.top);
+        Some(Self { bounds, reference, top, seam })
+    }
+
+    fn dimensions(self) -> (u32, u32) {
+        ((self.bounds.right - self.bounds.left) as u32, (self.bounds.bottom - self.bounds.top) as u32)
+    }
+
+    fn cell_width(self, size: f64) -> u32 {
+        let (w, h) = self.dimensions();
+        let (rw, rh) = (self.reference.right - self.reference.left, self.reference.bottom - self.reference.top);
+        let limit = ((f64::from(w) * f64::from(h) / (2.0 * MAX_CANVAS_CELLS)).sqrt().ceil()) as u32;
+        cell_width(rw as u32, rh as u32, 1.0, size).max(limit)
+    }
+
+    fn crop(self, screen: RECT, w: u32, h: u32) -> Viewport {
+        Viewport { x: screen.left - self.bounds.left, y: screen.top - self.bounds.top, w, h }
+    }
+
+    fn food_x(self, x: f32) -> f32 {
+        if self.seam.is_none() {
+            return x;
+        }
+        let width = (self.top.right - self.top.left) as f32;
+        let local_x = (x + 1.0) * 0.5 * width;
+        let canvas_x = (self.top.left - self.bounds.left) as f32 + local_x;
+        canvas_x * 2.0 / self.dimensions().0 as f32 - 1.0
+    }
+}
+
+struct SharedReef {
+    layout: CanvasLayout,
+    grid: Grid,
+    scene: Option<ReefScene>,
 }
 
 struct App {
     mode: Mode,
     gpu: Gpu,
     views: Vec<View>,
+    shared: Option<SharedReef>,
     settings: Settings,
+    camera: Option<Camera>,
     music: Option<Music>,
     music_wanted: bool,
     /// true when `ASCIIREEF_BATTERY` decides, so the power source isn't watched
@@ -403,13 +518,20 @@ impl App {
                             None,
                         )?
                     };
-                    self.views.push(View::new(hwnd));
+                    let mut view = View::new(hwnd);
+                    view.screen = *r;
+                    self.views.push(view);
                 }
                 if let Some(first) = self.views.first() {
                     unsafe {
                         let _ = SetForegroundWindow(first.hwnd);
                     }
                 }
+                self.shared = CanvasLayout::from_monitors(&rects).map(|layout| SharedReef {
+                    layout,
+                    grid: Grid::new(),
+                    scene: None,
+                });
                 log::info(format!("full screen on {} monitor(s): {:?}", rects.len(), rects));
             }
             Mode::Preview(parent) => {
@@ -475,7 +597,9 @@ impl App {
             let owner = self.wall.as_ref().map(|w| w.tray).or(self.views.first().map(|v| v.hwnd));
             if let Some(owner) = owner {
                 let h = HANDLE(owner.0);
-                let display = matches!(self.mode, Mode::Full | Mode::Wallpaper).then_some(&GUID_CONSOLE_DISPLAY_STATE);
+                let display = (matches!(self.mode, Mode::Full | Mode::Wallpaper)
+                    || (self.mode == Mode::Window && self.settings.camera))
+                    .then_some(&GUID_CONSOLE_DISPLAY_STATE);
                 let source = (!self.battery_forced).then_some(&GUID_ACDC_POWER_SOURCE);
                 for guid in [display, source].into_iter().flatten() {
                     match unsafe { RegisterPowerSettingNotification(h, guid, DEVICE_NOTIFY_WINDOW_HANDLE) } {
@@ -498,6 +622,7 @@ impl App {
     }
 
     fn drop_views(&mut self) {
+        self.shared = None;
         FLAGS.with(|f| f.tearing_down.set(true));
         for v in self.views.drain(..) {
             drop(v.target);
@@ -632,33 +757,22 @@ impl App {
     /// seconds. False when the GPU went away.
     fn frame(&mut self, step: f32, steps: u32) -> bool {
         let preview = matches!(self.mode, Mode::Preview(_));
-        for v in &mut self.views {
-            if v.covered {
-                continue;
-            }
-            let mut rc = RECT::default();
-            if unsafe { GetClientRect(v.hwnd, &mut rc) }.is_err() {
-                continue;
-            }
-            let (w, h) = ((rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32);
-            if w < 16 || h < 16 {
-                continue;
-            }
-            match &mut v.target {
-                None => match WindowTarget::new(&self.gpu, v.hwnd, w, h) {
-                    Ok(t) => v.target = Some(t),
-                    Err(e) => {
-                        log::error(format!("cannot make a swap chain: {e}"));
-                        return false;
-                    }
-                },
-                Some(t) => {
-                    if let Err(e) = t.resize(&self.gpu, w, h) {
-                        log::error(format!("resize to {w}x{h} failed: {e}"));
-                        return false;
-                    }
+        let interaction = self.camera.as_ref().map(Camera::interaction).unwrap_or_default();
+        let mut sizes = Vec::with_capacity(self.views.len());
+        for view in &mut self.views {
+            match view.prepare_target(&self.gpu) {
+                Ok(size) => sizes.push(size),
+                Err(error) => {
+                    log::error(format!("cannot prepare a swap chain: {error}"));
+                    return false;
                 }
             }
+        }
+        if self.shared.is_some() {
+            return self.frame_shared(step, steps, &interaction, &sizes);
+        }
+        for (v, size) in self.views.iter_mut().zip(sizes) {
+            let Some((w, h)) = size else { continue };
             let dpi = if v.dpi != 0 { v.dpi } else { unsafe { GetDpiForWindow(v.hwnd) } };
             let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
             let size = self.settings.char_size as f64 / 100.0;
@@ -686,8 +800,7 @@ impl App {
             // the status line needs room; never in the preview box
             let thumbnail = (w as f64) / scale < 520.0 || (h as f64) / scale < 340.0;
             scene.show_hud = self.settings.status_line && !thumbnail && !preview;
-            move_scene(scene, step, steps);
-            scene.render();
+            render_scene(scene, step, steps, &interaction, interaction.gesture.food);
             match target.rtv() {
                 Some(rtv) => {
                     v.grid.draw(&self.gpu, scene, self.settings.theme, rtv);
@@ -699,6 +812,61 @@ impl App {
                 return false;
             }
             v.frames += 1;
+        }
+        true
+    }
+
+    fn frame_shared(&mut self, step: f32, steps: u32, interaction: &Interaction, sizes: &[Option<(u32, u32)>]) -> bool {
+        let Some(shared) = &mut self.shared else { return false };
+        if sizes.iter().all(Option::is_none) {
+            return true;
+        }
+        let layout = shared.layout;
+        let (w, h) = layout.dimensions();
+        let cell_w = layout.cell_width(self.settings.char_size as f64 / 100.0);
+        let grid = &mut shared.grid;
+        if let Err(error) = grid.layout_canvas(&self.gpu, w, h, cell_w) {
+            log::warn(format!("shared reef layout failed, using a reef on each display: {error}"));
+            self.shared = None;
+            return true;
+        }
+        let changed = shared
+            .scene
+            .as_ref()
+            .is_none_or(|s| s.cols != grid.cols || s.rows != grid.rows || s.time > SCENE_HOURS * 3600.0);
+        if changed {
+            self.seeds += 1;
+            let seed = random_seed(self.seeds);
+            let (cols, rows, aspect) = (grid.cols, grid.rows, grid.cell_aspect());
+            let mut scene = match layout.seam {
+                Some(seam) => ReefScene::new_spanning(cols, rows, aspect, seed, grid.row_at(seam)),
+                None => ReefScene::new(cols, rows, aspect, seed),
+            };
+            let hud_col = grid.column_at(layout.top.left - layout.bounds.left).ceil().max(0.0) as usize;
+            scene.set_hud_origin(hud_col, 0);
+            shared.scene = Some(scene);
+            log::info(format!("shared reef {w}x{h} px, {cols}x{rows} cells, seam {:?}, seed {seed}", layout.seam));
+        }
+        let Some(scene) = &mut shared.scene else { return false };
+        scene.show_hud = self.settings.status_line;
+        let food = interaction.gesture.food.map(|x| layout.food_x(x));
+        render_scene(scene, step, steps, interaction, food);
+        if !grid.upload_frame(&self.gpu, scene) {
+            return false;
+        }
+        for (view, size) in self.views.iter_mut().zip(sizes) {
+            let (Some((w, h)), Some(target)) = (size, &view.target) else { continue };
+            if let Some(rtv) = target.rtv() {
+                let crop = layout.crop(view.screen, *w, *h);
+                grid.draw_cropped(&self.gpu, scene.time, self.settings.theme, rtv, crop);
+            } else {
+                target.clear(&self.gpu);
+            }
+            if !target.present() {
+                log::warn("the GPU was removed or reset");
+                return false;
+            }
+            view.frames += 1;
         }
         true
     }
@@ -716,6 +884,9 @@ impl App {
         for v in &mut self.views {
             v.target = None;
             v.grid = Grid::new();
+        }
+        if let Some(shared) = &mut self.shared {
+            shared.grid = Grid::new();
         }
         match Gpu::new(false) {
             Ok(g) => {
@@ -823,7 +994,9 @@ pub fn run(mode: Mode) -> i32 {
         mode,
         gpu,
         views: Vec::new(),
+        shared: None,
         settings,
+        camera: None,
         music: None,
         // a wallpaper that plays music all day would be too much
         music_wanted: settings.music && matches!(mode, Mode::Full | Mode::Window),
@@ -878,6 +1051,8 @@ pub fn run(mode: Mode) -> i32 {
     let mut msg = MSG::default();
     // wallpaper: nothing to draw, so wake up only for the next look around
     let mut idle = false;
+    let camera_enabled = settings.camera && matches!(mode, Mode::Full | Mode::Window);
+    let mut camera_attempted = false;
     'run: loop {
         let next = match &app.wall {
             Some(w) if idle => w.next_check,
@@ -964,6 +1139,8 @@ pub fn run(mode: Mode) -> i32 {
         }
         let slots = pacer.frame(now);
         if FLAGS.with(|f| f.display_off.get()) {
+            drop(app.camera.take());
+            camera_attempted = false;
             continue;
         }
         if !app.frame(pacer.step(), slots) {
@@ -972,6 +1149,10 @@ pub fn run(mode: Mode) -> i32 {
                 break 'run;
             }
             continue;
+        }
+        if camera_enabled && !camera_attempted {
+            camera_attempted = true;
+            app.camera = Camera::start();
         }
         if !battery {
             app.start_music_if_wanted();
@@ -983,6 +1164,7 @@ pub fn run(mode: Mode) -> i32 {
 
     // the screen comes back at once; the music fades out behind it
     app.hide_windows();
+    drop(app.camera.take());
     let frames: Vec<u64> = app.views.iter().map(|v| v.frames).collect();
     let secs = started.elapsed().as_secs_f64();
     if let Some(m) = app.music.take() {
@@ -1002,6 +1184,34 @@ pub fn run(mode: Mode) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stacked_displays_share_physical_pixels_and_a_seam() {
+        let bottom = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        let top = RECT { left: 274, top: -1440, right: 3714, bottom: 0 };
+        let layout = CanvasLayout::from_monitors(&[bottom, top]).unwrap();
+        assert_eq!(layout.dimensions(), (3840, 3600));
+        assert_eq!(layout.reference, bottom);
+        assert_eq!(layout.seam, Some(1440));
+        let lower = layout.crop(bottom, 3840, 2160);
+        let upper = layout.crop(top, 3440, 1440);
+        assert_eq!((lower.x, lower.y), (0, 1440));
+        assert_eq!((upper.x, upper.y), (274, 0));
+        assert_eq!(upper.y as u32 + upper.h, lower.y as u32);
+        assert!(layout.food_x(-1.0) > -1.0 && layout.food_x(1.0) < 1.0);
+    }
+
+    #[test]
+    fn adjacent_horizontal_displays_share_a_reef_and_disconnected_displays_do_not() {
+        let left = RECT { left: -1280, top: 0, right: 0, bottom: 720 };
+        let mut right = RECT { left: 0, top: 180, right: 1600, bottom: 1080 };
+        let layout = CanvasLayout::from_monitors(&[left, right]).unwrap();
+        assert_eq!(layout.dimensions(), (2880, 1080));
+        assert!(layout.seam.is_none());
+        assert_eq!(layout.food_x(0.4), 0.4);
+        right.left += 20;
+        assert!(CanvasLayout::from_monitors(&[left, right]).is_none());
+    }
 
     #[test]
     fn preview_never_runs_faster_than_30() {

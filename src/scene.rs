@@ -6,6 +6,8 @@ use crate::cellbuffer::{mat, rim_glyph, stroke_glyph, CellBuffer};
 use crate::core::*;
 use crate::fish::{self, Fish, SwimBounds};
 
+const FOOD_DEPTH: f32 = 0.65;
+
 #[derive(Clone, Copy)]
 struct Snow {
     p: V3,
@@ -23,11 +25,37 @@ struct Bubble {
     delay: f32,
 }
 
+struct Food {
+    p: V3,
+    settled_x: f32,
+    sink: f32,
+    delay: f32,
+}
+
+#[derive(Default)]
+struct Viewer {
+    motion: Option<(f32, f32)>,
+    pinch: Option<(f32, f32)>,
+    startle: bool,
+    food_x: Option<f32>,
+    motion_time: f32,
+    greeted_this_visit: bool,
+    next_greeting: f32,
+    familiarity: u8,
+}
+
 struct Coral {
     segs: Vec<(V3, V3)>,
     tips: Vec<V3>,
     ph: f32,
     tint: V3,
+}
+
+struct Kelp {
+    root: V3,
+    height: f32,
+    lean: f32,
+    phase: f32,
 }
 
 pub struct ReefScene {
@@ -50,20 +78,34 @@ pub struct ReefScene {
     rng: Rng,
     snow: Vec<Snow>,
     bubbles: Vec<Bubble>,
+    food: Vec<Food>,
     corals: Vec<Coral>,
+    kelp: Vec<Kelp>,
     next_burst: f32,
     acc: f32,
     vis_w: f32,
     top_y: f32,
     bounds: SwimBounds,
+    viewer: Viewer,
+    hud_origin: (usize, usize),
     glow_a: Vec<V3>,
     glow_b: Vec<V3>,
 }
 
 impl ReefScene {
     pub fn new(cols: usize, rows: usize, cell_aspect: f32, seed: u64) -> ReefScene {
+        Self::with_view(cols, rows, cell_aspect, seed, None)
+    }
+
+    /// One reef spanning adjacent displays, with the lower display starting at `seam_row`.
+    pub fn new_spanning(cols: usize, rows: usize, cell_aspect: f32, seed: u64, seam_row: f32) -> ReefScene {
+        Self::with_view(cols, rows, cell_aspect, seed, Some(seam_row))
+    }
+
+    fn with_view(cols: usize, rows: usize, cell_aspect: f32, seed: u64, seam_row: Option<f32>) -> ReefScene {
         let cols = cols.max(8);
         let rows = rows.max(4);
+        let seam_row = seam_row.filter(|&row| (1.0..=rows as f32 - 1.0).contains(&row));
         let mut rng = Rng::new(seed);
         let mut cam = Camera::default();
 
@@ -71,25 +113,33 @@ impl ReefScene {
         // a portrait one more water above.
         let grid_aspect = cols as f32 / (rows as f32 * cell_aspect);
         let landscape = grid_aspect >= 2.5 / 2.35;
-        let (vis_w, vis_h) = if landscape {
+        let (vis_w, vis_h, horizon) = if let Some(seam) = seam_row {
+            // Preserve the apparent scale of the lower display and extend the water above it.
+            let lower_rows = rows as f32 - seam;
+            let lower_aspect = grid_aspect * rows as f32 / lower_rows;
+            let lower_h = mx(2.35, 2.5 / lower_aspect);
+            let vis_h = lower_h * rows as f32 / lower_rows;
+            let horizon = (seam + lower_rows * (0.76 - cam.pos.y / lower_h)) / rows as f32;
+            (vis_h * grid_aspect, vis_h, horizon)
+        } else if landscape {
             let vis_h: f32 = 2.35;
-            (vis_h * grid_aspect, vis_h)
+            (vis_h * grid_aspect, vis_h, 0.69)
         } else {
             let vis_w: f32 = 2.5;
-            (vis_w, vis_w / grid_aspect)
+            (vis_w, vis_w / grid_aspect, 0.74)
         };
-        let horizon: f32 = if landscape { 0.69 } else { 0.74 };
         cam.aspect = cell_aspect;
         cam.focal = rows as f32 * cam.pos.z / vis_h;
         cam.cx = cols as f32 / 2.0;
         cam.cy = rows as f32 * horizon;
         let top_y = cam.pos.y + horizon * vis_h;
+        let seam_height = seam_row.map(|row| cam.pos.y + (cam.cy - row) * cam.pos.z / cam.focal);
 
         let rx = clampf(vis_w * 0.24, 0.7, 1.1);
         let anemone = Anemone::new(rx, 0.7, (36.0 * rx / 0.9) as usize, &mut rng);
         let bounds = SwimBounds {
             half_w: mn(vis_w * 0.5, 3.8),
-            top: mn(top_y, 3.6),
+            top: if seam_row.is_some() { top_y } else { mn(top_y, 3.6) },
             eye: cam.pos,
             y_lo: 0.75,
             z_lo: -0.7,
@@ -121,6 +171,25 @@ impl ReefScene {
             corals.push(make_coral(&mut rng, v3(x, 0.0, z), height));
         }
 
+        let mut kelp = Vec::new();
+        if let Some(seam) = seam_row {
+            let reach = seam - mn(rows as f32 * 0.045, (rows as f32 - seam) * 0.12);
+            for (i, (x, fraction)) in
+                [(-0.79, 0.75), (-0.68, 1.0), (-0.58, 0.85), (0.56, 0.82), (0.67, 1.0), (0.78, 0.73)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let root = v3(x * vis_w * 0.5, 0.02, -0.15 - (i % 3) as f32 * 0.37);
+                let top = cam.pos.y + (cam.cy - reach) * (cam.pos.z - root.z) / cam.focal;
+                kelp.push(Kelp {
+                    root,
+                    height: (top - root.y) * fraction,
+                    lean: if i % 2 == 0 { 0.16 } else { -0.19 },
+                    phase: i as f32 * 1.65,
+                });
+            }
+        }
+
         let n = cols * rows;
         let mut scene = ReefScene {
             cols,
@@ -137,16 +206,24 @@ impl ReefScene {
             rng,
             snow,
             bubbles: Vec::new(),
+            food: Vec::new(),
             corals,
+            kelp,
             next_burst: 5.0,
             acc: 0.0,
             vis_w,
             top_y,
             bounds,
+            viewer: Viewer::default(),
+            hud_origin: (0, 0),
             glow_a: vec![V3::ZERO; n],
             glow_b: vec![V3::ZERO; n],
         };
         scene.fish.pos = v3(rx * 0.9, 1.5, 0.6);
+        if let Some(height) = seam_height {
+            scene.fish.pos.y = mn(1.5, lerp(bounds.y_lo, height, 0.45));
+            scene.fish.set_swim_seam(height);
+        }
         // let the arms settle before the first frame
         for _ in 0..90 {
             scene.tick(1.0 / 60.0);
@@ -154,7 +231,113 @@ impl ReefScene {
         scene
     }
 
+    /// Place the status line relative to the top left of a display inside the shared reef.
+    pub fn set_hud_origin(&mut self, column: usize, row: usize) {
+        self.hud_origin = (column, row);
+    }
+
     // simulation
+
+    /// Set the viewer's position from -1 to 1 on each axis, positive right and down.
+    /// A startle is a one-shot event held until the next simulation tick.
+    pub fn set_viewer_motion(&mut self, position: Option<(f32, f32)>, startle: bool) {
+        self.viewer.motion = Self::viewer_position(position);
+        self.viewer.startle |= startle;
+    }
+
+    /// Look towards the held pinch, using the same screen coordinates as viewer motion.
+    pub fn show_pinched_hand(&mut self, position: Option<(f32, f32)>) {
+        self.viewer.pinch = Self::viewer_position(position);
+    }
+
+    /// Drop a small portion of food from the top of the view at horizontal screen position `x`.
+    pub fn offer_food(&mut self, x: f32) {
+        if x.is_finite() {
+            self.viewer.food_x = Some(x.clamp(-1.0, 1.0));
+        }
+    }
+
+    fn viewer_position(position: Option<(f32, f32)>) -> Option<(f32, f32)> {
+        position.filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0)))
+    }
+
+    fn drop_food(&mut self, x: f32) {
+        let z = FOOD_DEPTH;
+        let scale = (self.cam.pos.z - z) / self.cam.focal;
+        let left = self.cam.pos.x + x * self.cam.cx * scale * 0.87 / self.cam.aspect;
+        let top = self.cam.pos.y + (self.cam.cy - mn(3.0, self.rows as f32 * 0.12)) * scale;
+        for (offset, delay, sink) in [(-0.095, 0.0, 0.31), (0.07, 0.23, 0.29), (0.0, 0.46, 0.27)] {
+            let p = v3(left + offset, top, z);
+            let settled_x = self.bounds.fit(p, 0.58).x;
+            self.food.push(Food { p, settled_x, delay, sink });
+        }
+    }
+
+    fn update_viewer(&mut self, h: f32) {
+        let food_x = self.viewer.food_x.take();
+        let startled = std::mem::take(&mut self.viewer.startle);
+        if startled {
+            self.fish.startle(self.viewer.motion, &self.bounds);
+            self.viewer.motion_time = 0.0;
+            self.viewer.next_greeting = mx(self.viewer.next_greeting, self.time + 3.0);
+        } else if let Some(x) = food_x.filter(|_| self.food.is_empty()) {
+            self.drop_food(x);
+        }
+
+        let mut gaze = self.viewer.pinch.or(self.viewer.motion);
+        if let Some(flake) = self.food.iter().find(|flake| flake.delay <= 0.0) {
+            self.fish.seek_food(flake.p);
+            let screen = self.cam.project(flake.p);
+            gaze = Self::viewer_position(Some((screen.x / self.cam.cx - 1.0, screen.y / self.rows as f32 * 2.0 - 1.0)));
+        } else {
+            self.fish.finish_feeding(&self.bounds);
+        }
+        self.fish.follow_viewer(gaze, h);
+
+        if let Some((x, _)) = self.viewer.motion.filter(|_| !startled) {
+            self.viewer.motion_time += h;
+            let familiarity = self.viewer.familiarity as f32 / 4.0;
+            let attentive = self.viewer.motion_time >= lerp(0.36, 0.22, familiarity);
+            if attentive
+                && !self.viewer.greeted_this_visit
+                && self.viewer.pinch.is_none()
+                && self.food.is_empty()
+                && self.time >= self.viewer.next_greeting
+                && self.fish.greet(x, familiarity, &self.bounds)
+            {
+                self.viewer.greeted_this_visit = true;
+                self.viewer.next_greeting = self.time + lerp(9.0, 5.0, familiarity);
+            }
+        } else {
+            self.viewer.motion_time = 0.0;
+            self.viewer.greeted_this_visit = false;
+        }
+    }
+
+    fn update_food(&mut self, h: f32) {
+        if self.food.is_empty() {
+            return;
+        }
+        // Tall views show more water above the fish. Let the flakes sink through that space sooner.
+        let ceiling = self.bounds.fit(v3(0.0, self.bounds.top, FOOD_DEPTH), 0.0).y + 0.4;
+        let mut bit = false;
+        self.food.retain_mut(|flake| {
+            if flake.delay > 0.0 {
+                flake.delay -= h;
+                return true;
+            }
+            flake.p.x += (flake.settled_x - flake.p.x) * h * 0.85;
+            flake.p.y -= (flake.sink + mx(0.0, flake.p.y - ceiling) * 0.85) * h;
+            if self.fish.bite(flake.p) {
+                bit = true;
+                return false;
+            }
+            flake.p.y > 0.4
+        });
+        if bit {
+            self.bubbles.push(Bubble { p: self.fish.mouth(), v: 0.48, ph: PI * 0.5, size: 0.42, delay: 0.0 });
+        }
+    }
 
     pub fn advance(&mut self, dt: f32) {
         self.acc += mn(mx(dt, 0.0), 0.1);
@@ -168,7 +351,14 @@ impl ReefScene {
     fn tick(&mut self, h: f32) {
         self.time += h;
         let time = self.time;
+        self.update_viewer(h);
+        let greeting = self.fish.is_greeting();
         self.fish.update(h, time, &mut self.rng, &self.bounds);
+        if greeting && self.fish.is_gazing() {
+            self.viewer.familiarity = (self.viewer.familiarity + 1).min(4);
+            self.bubbles.push(Bubble { p: self.fish.mouth(), v: 0.4, ph: 0.0, size: 0.38, delay: 0.18 });
+        }
+        self.update_food(h);
         self.anemone.step(time, &self.fish);
 
         let (vis_w, top_y) = (self.vis_w, self.top_y);
@@ -229,6 +419,7 @@ impl ReefScene {
         self.anemone.draw(&mut self.buf, &self.cam);
         self.fish.draw(&mut self.buf, &self.cam, self.time);
         self.draw_corals();
+        self.draw_kelp();
         self.draw_particles();
         self.resolve();
         if self.show_hud {
@@ -255,6 +446,35 @@ impl ReefScene {
                 let p = cam.project(t + v3(st, 0.02, 0.0));
                 let lit = mn((0.5 + 0.9 * t.y) * fog(p.z), 1.0);
                 buf.plot(v3(p.x, p.y, p.z - 0.01), if i % 3 == 0 { b'o' } else { b'*' }, c.tint * lit);
+            }
+        }
+    }
+
+    fn draw_kelp(&mut self) {
+        let cam = &self.cam;
+        let buf = &mut self.buf;
+        let time = self.time;
+        for stalk in &self.kelp {
+            let point = |u: f32| {
+                let sweep = 0.13 * (time * 0.82 + stalk.phase - 3.0 * u).sin();
+                stalk.root + v3((stalk.lean + sweep) * u * u, stalk.height * u, 0.08 * u * u)
+            };
+            let mut previous = cam.project(stalk.root);
+            for i in 1..=16 {
+                let u = i as f32 / 16.0;
+                let at = point(u);
+                let screen = cam.project(at);
+                let color = lerp3(rgb(30.0, 83.0, 75.0), rgb(95.0, 170.0, 142.0), u) * fog(screen.z);
+                buf.stroke(previous, screen, color, 0);
+                previous = screen;
+                if i % 2 == 0 && i < 15 {
+                    let direction = if i % 4 == 0 { 1.0 } else { -1.0 };
+                    let width = 0.29 * (PI * u).sin() * direction;
+                    let bend = cam.project(at + v3(width * 0.58, 0.09, 0.02));
+                    let tip = cam.project(at + v3(width, 0.20, 0.05));
+                    buf.stroke(screen, bend, color * 0.92, 0);
+                    buf.stroke(bend, tip, color, 0);
+                }
             }
         }
     }
@@ -294,6 +514,11 @@ impl ReefScene {
                 b'O'
             };
             buf.plot(p, g, pale * (0.85 * fog(p.z)));
+        }
+        for flake in self.food.iter().filter(|flake| flake.delay <= 0.0) {
+            let p = cam.project(flake.p);
+            let blink = 0.88 + 0.12 * (self.time * 4.0 + flake.settled_x * 6.0).sin();
+            buf.plot(p, b'*', rgb(255.0, 206.0, 102.0) * blink);
         }
     }
 
@@ -342,6 +567,8 @@ impl ReefScene {
         let mut n = 0;
         let arm_n = anemone::RAMP.len() as f32;
         let body_n = fish::RAMP.len() as f32;
+        let left_gaze = self.fish.pupil_offset(-1.0);
+        let right_gaze = self.fish.pupil_offset(1.0);
         for r in 0..self.rows {
             for c in 0..self.cols {
                 let i = r * self.cols + c;
@@ -357,7 +584,9 @@ impl ReefScene {
                     mat::BODY => {
                         n += 1;
                         let l = self.buf.lum[i];
-                        let (base, mark) = fish::skin(self.buf.par[i]);
+                        let local = self.buf.par[i];
+                        let gaze = if local.z < 0.0 { left_gaze } else { right_gaze };
+                        let (base, mark) = fish::skin_with_gaze(local, gaze);
                         let (g, col) = match mark {
                             // the dark edge of a bar
                             3 => (b'|', base * (0.45 + 0.5 * l)),
@@ -416,13 +645,14 @@ impl ReefScene {
     }
 
     fn draw_hud(&mut self) {
-        if !(self.rows > 24 && self.cols > 60) {
+        let (left, top) = self.hud_origin;
+        if self.rows.saturating_sub(top) <= 24 || self.cols.saturating_sub(left) <= 60 {
             return;
         }
         let text = self.hud_text();
-        let row = 2;
+        let row = top + 2;
         let tint = v3(0.50, 0.55, 0.63);
-        for (col, b) in (4..self.cols - 1).zip(text.bytes()) {
+        for (col, b) in (left + 4..self.cols - 1).zip(text.bytes()) {
             let i = row * self.cols + col;
             self.buf.glyph[i] = if b == 32 { 0 } else { b };
             self.buf.color[i] = tint;
@@ -567,6 +797,186 @@ mod tests {
         b.render();
         assert_eq!(a.cells, b.cells);
         assert_eq!(a.glow, b.glow);
+    }
+
+    #[test]
+    fn the_fish_retreats_from_a_startle_then_resumes_swimming() {
+        let mut s = ReefScene::new(190, 62, 2.0, 7);
+        s.fish.pos = v3(0.0, 1.35, 1.9);
+        s.fish.yaw = PI / 2.0;
+        s.fish.f = v3(0.0, 0.0, 1.0);
+        s.set_viewer_motion(Some((0.8, 0.0)), true);
+        s.set_viewer_motion(Some((0.8, 0.0)), false);
+        for _ in 0..24 {
+            s.advance(1.0 / 30.0);
+        }
+        assert_eq!(s.fish.leg_name(), "flee");
+        assert!(s.fish.pos.x < -0.25, "{}", s.fish.pos.x);
+        assert!(s.fish.pos.z < 1.55, "{}", s.fish.pos.z);
+        for _ in 0..90 {
+            s.advance(1.0 / 30.0);
+        }
+        assert_ne!(s.fish.leg_name(), "flee");
+    }
+
+    #[test]
+    fn pupils_follow_the_viewer_and_recenter_when_they_leave() {
+        let mut s = ReefScene::new(190, 62, 2.0, 7);
+        s.set_viewer_motion(Some((0.0, -0.85)), false);
+        for _ in 0..15 {
+            s.advance(1.0 / 30.0);
+        }
+        let gaze = s.fish.pupil_offset(1.0);
+        assert!(gaze.1 > fish::EYE_R * 0.3);
+        let pupil_top = fish::EYE_AT + v3(gaze.0, gaze.1 + fish::EYE_R * 0.25, 0.0);
+        assert_eq!(fish::skin(pupil_top).1, 1);
+        assert_eq!(fish::skin_with_gaze(pupil_top, gaze).1, 2);
+        s.set_viewer_motion(None, false);
+        for _ in 0..60 {
+            s.advance(1.0 / 30.0);
+        }
+        assert_eq!(s.fish.pupil_offset(1.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_held_pinch_draws_the_fishs_gaze_toward_the_hand() {
+        let mut s = ReefScene::new(190, 62, 2.0, 7);
+        s.set_viewer_motion(Some((0.0, 0.6)), false);
+        s.show_pinched_hand(Some((0.0, -0.82)));
+        for _ in 0..25 {
+            s.advance(1.0 / 30.0);
+        }
+        assert!(s.fish.pupil_offset(1.0).1 > 0.0);
+        assert!(s.food.is_empty());
+        assert!(!s.fish.is_greeting());
+    }
+
+    #[test]
+    fn gentle_passes_get_distinct_greetings_and_build_familiarity() {
+        let mut s = ReefScene::new(190, 62, 2.0, 7);
+        s.set_viewer_motion(Some((0.75, 0.0)), false);
+        for _ in 0..14 {
+            s.advance(1.0 / 30.0);
+        }
+        assert!(s.fish.is_greeting());
+        let depth = s.fish.pos.z;
+        for _ in 0..330 {
+            s.advance(1.0 / 30.0);
+        }
+        assert_eq!(s.viewer.familiarity, 1);
+        assert!(!s.fish.is_greeting());
+        s.set_viewer_motion(None, false);
+        s.advance(1.0 / 30.0);
+        s.set_viewer_motion(Some((0.0, -0.1)), false);
+        for _ in 0..14 {
+            s.advance(1.0 / 30.0);
+        }
+        assert!(s.fish.is_greeting());
+        for _ in 0..125 {
+            s.advance(1.0 / 30.0);
+        }
+        assert_eq!(s.viewer.familiarity, 2);
+        assert!(s.fish.pos.z > depth);
+    }
+
+    #[test]
+    fn a_flake_falls_from_the_gesture_and_is_eaten() {
+        let mut s = ReefScene::new(192, 62, 2.0, 12);
+        s.offer_food(0.55);
+        s.advance(1.0 / 30.0);
+        assert_eq!(s.food.len(), 3);
+        let first = s.cam.project(s.food[0].p);
+        assert!(first.x > s.cam.cx && first.y < 5.0);
+        let initially_y = s.food[0].p.y;
+        for _ in 0..20 {
+            s.advance(1.0 / 30.0);
+        }
+        assert!(s.food[0].p.y < initially_y - 0.15);
+        assert_eq!(s.fish.leg_name(), "feeding");
+
+        let mut served = 0;
+        for _ in 0..240 {
+            let before = s.food.len();
+            s.advance(1.0 / 30.0);
+            if s.food.len() < before && s.bubbles.iter().any(|bubble| bubble.v == 0.48) {
+                served += 1;
+            }
+        }
+        assert_eq!(served, 3);
+        assert!(s.food.is_empty());
+        assert_ne!(s.fish.leg_name(), "feeding");
+    }
+
+    #[test]
+    fn a_startle_interrupts_pet_interaction() {
+        let mut s = ReefScene::new(190, 62, 2.0, 7);
+        s.offer_food(0.0);
+        s.advance(1.0 / 30.0);
+        assert_eq!(s.fish.leg_name(), "feeding");
+        s.set_viewer_motion(Some((0.6, 0.0)), true);
+        s.advance(1.0 / 30.0);
+        assert_eq!(s.fish.leg_name(), "flee");
+        for _ in 0..12 {
+            s.advance(1.0 / 30.0);
+        }
+        assert_eq!(s.fish.leg_name(), "flee");
+        assert_eq!(s.food.len(), 3);
+    }
+
+    #[test]
+    fn a_single_fish_swims_up_and_down_through_a_shared_monitor_seam() {
+        let seam = 40.0;
+        let mut s = ReefScene::new_spanning(214, 100, 2.0, 7, seam);
+        assert!(s.cam.project(s.fish.pos).y > seam);
+        let mut reached_upper = false;
+        let mut returned_lower = false;
+        for _ in 0..840 {
+            s.advance(1.0 / 30.0);
+            let y = s.cam.project(s.fish.pos).y;
+            reached_upper |= y < seam - 7.0;
+            returned_lower |= reached_upper && y > seam + 7.0;
+        }
+        assert!(reached_upper && returned_lower);
+    }
+
+    #[test]
+    fn the_kelp_is_rooted_below_the_seam_with_a_few_tips_above_it() {
+        let seam = 40.0;
+        let s = ReefScene::new_spanning(214, 100, 2.0, 7, seam);
+        let mut tips_above = 0;
+        for stalk in s.kelp {
+            assert!(s.cam.project(stalk.root).y > seam + 20.0);
+            let tip = s.cam.project(stalk.root + v3(0.0, stalk.height, 0.08)).y;
+            assert!(tip > seam - 9.0);
+            tips_above += usize::from(tip < seam);
+        }
+        assert_eq!(tips_above, 2);
+    }
+
+    #[test]
+    fn the_fish_chases_food_into_the_upper_display() {
+        let seam = 40.0;
+        let mut s = ReefScene::new_spanning(214, 100, 2.0, 7, seam);
+        s.offer_food(0.4);
+        s.advance(1.0 / 30.0);
+        assert!(s.cam.project(s.food[0].p).y < 5.0);
+        let mut fed_above = false;
+        for _ in 0..270 {
+            let flakes = s.food.len();
+            s.advance(1.0 / 30.0);
+            fed_above |= s.food.len() < flakes && s.cam.project(s.fish.mouth()).y < seam;
+        }
+        assert!(fed_above);
+        assert!(s.food.is_empty());
+    }
+
+    #[test]
+    fn the_status_line_can_fit_inside_an_offset_monitor() {
+        let mut s = ReefScene::new_spanning(214, 100, 2.0, 7, 40.0);
+        s.set_hud_origin(18, 0);
+        s.render();
+        let frame = s.text();
+        assert!(frame.lines().nth(2).unwrap()[22..].starts_with("tail "));
     }
 
     #[test]

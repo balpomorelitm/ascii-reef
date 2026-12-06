@@ -9,7 +9,10 @@
 
 #![windows_subsystem = "windows"]
 
+mod camera;
 mod config;
+mod gesture;
+mod hand;
 mod log;
 mod music;
 mod saver;

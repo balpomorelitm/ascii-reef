@@ -26,3 +26,10 @@ win32-darkmode, by ysc3839
   https://github.com/ysc3839/win32-darkmode (MIT License)
   The uxtheme calls (SetPreferredAppMode and FlushMenuThemes by ordinal)
   that give the tray menu a dark look.
+
+MediaPipe palm detection and hand landmarks, by Google, converted to ONNX by OpenCV Zoo
+  https://huggingface.co/opencv/palm_detection_mediapipe/tree/233e619dcea1759bf6de707b9b904fe30881ea55
+  https://huggingface.co/opencv/handpose_estimation_mediapipe/tree/4b2a0b446e5cf2f11fb6b2c7251091c035d2c1f7
+  The two unmodified ONNX models and the Apache License, Version 2.0, are in
+  assets/hand-tracking. They run locally with Windows ML for the optional
+  finger gesture.

@@ -71,6 +71,10 @@ pub fn half_width(s: f32) -> f32 {
 /// Colour of the skin at a point of the unbent body. The mark is 1 on the
 /// iris, 2 on the pupil, 3 on the dark edge of a bar and 4 on the mouth.
 pub fn skin(lp: V3) -> (V3, i32) {
+    skin_with_gaze(lp, (0.0, 0.0))
+}
+
+pub(crate) fn skin_with_gaze(lp: V3, (gaze_x, gaze_y): (f32, f32)) -> (V3, i32) {
     let s = 0.5 - lp.x;
     let h = mx(half_height(s), 1e-3);
     let v = clampf(lp.y / h, -1.0, 1.0);
@@ -78,10 +82,12 @@ pub fn skin(lp: V3) -> (V3, i32) {
     let ex = lp.x - EYE_AT.x;
     let ey = lp.y - EYE_AT.y;
     let ed = (ex * ex + ey * ey).sqrt();
-    if ed < EYE_R * 0.5 {
-        return (PUPIL_TINT, 2);
-    }
     if ed < EYE_R {
+        let px = ex - gaze_x;
+        let py = ey - gaze_y;
+        if (px * px + py * py).sqrt() < EYE_R * 0.5 {
+            return (PUPIL_TINT, 2);
+        }
         return (EYE_TINT, 1);
     }
 
@@ -127,6 +133,10 @@ enum Leg {
     Resting,
     Approach,
     Gazing,
+    Traverse,
+    Greeting,
+    Feeding,
+    Flee,
 }
 
 /// A clownfish: a bending body of revolution plus fins made of single rays.
@@ -154,6 +164,9 @@ pub struct Fish {
     rest_left: f32,
     leg_effort: f32,
     leg_time: f32,
+    gaze: V3,
+    bite_left: f32,
+    swim_seam: Option<f32>,
 }
 
 impl Default for Fish {
@@ -187,6 +200,9 @@ impl Fish {
             rest_left: 0.0,
             leg_effort: 0.6,
             leg_time: 0.0,
+            gaze: V3::ZERO,
+            bite_left: 0.0,
+            swim_seam: None,
         }
     }
 
@@ -198,7 +214,97 @@ impl Fish {
             Leg::Resting => "resting",
             Leg::Approach => "approach",
             Leg::Gazing => "gazing",
+            Leg::Traverse => "exploring",
+            Leg::Greeting => "greeting",
+            Leg::Feeding => "feeding",
+            Leg::Flee => "flee",
         }
+    }
+
+    pub(crate) fn follow_viewer(&mut self, position: Option<(f32, f32)>, dt: f32) {
+        let target = position.map_or(V3::ZERO, |(x, y)| v3(x, -y, 0.0));
+        self.gaze += (target - self.gaze) * mn(1.0, dt * 7.0);
+        if position.is_none() && length_squared(self.gaze) < 1e-6 {
+            self.gaze = V3::ZERO;
+        }
+    }
+
+    pub(crate) fn pupil_offset(&self, side: f32) -> (f32, f32) {
+        let travel = EYE_R * 0.48 / mx(1.0, length(self.gaze));
+        // The head narrows towards the nose, so each eye lies on a different slope.
+        let across_eye = norm(self.f - self.s * (side * 0.65), self.f);
+        (dot(self.gaze, across_eye) * travel, dot(self.gaze, self.u) * travel)
+    }
+
+    pub(crate) fn set_swim_seam(&mut self, height: f32) {
+        self.swim_seam = Some(height);
+    }
+
+    pub(crate) fn greet(&mut self, viewer_x: f32, familiarity: f32, b: &SwimBounds) -> bool {
+        if matches!(self.leg, Leg::Greeting | Leg::Feeding | Leg::Flee) {
+            return false;
+        }
+        let z = mn(lerp(1.55, 2.1, familiarity), b.eye.z * (1.0 - 0.75 / b.half_w));
+        let scale = (b.eye.z - z) / b.eye.z;
+        let x = viewer_x * b.half_w * scale * 0.72;
+        let y = b.eye.y + (b.top - b.eye.y) * scale * 0.55;
+        self.target = b.fit(v3(x, y, z), 0.58);
+        self.leg = Leg::Greeting;
+        self.leg_time = 0.0;
+        true
+    }
+
+    pub(crate) fn is_greeting(&self) -> bool {
+        self.leg == Leg::Greeting
+    }
+
+    pub(crate) fn is_gazing(&self) -> bool {
+        self.leg == Leg::Gazing
+    }
+
+    pub(crate) fn seek_food(&mut self, food: V3) {
+        if self.leg == Leg::Flee {
+            return;
+        }
+        self.leg = Leg::Feeding;
+        self.target = food;
+    }
+
+    pub(crate) fn finish_feeding(&mut self, b: &SwimBounds) {
+        if self.leg == Leg::Feeding {
+            self.target = b.fit(v3(self.pos.x * 0.6, 1.4, 0.35), 0.65);
+            self.leg = Leg::Cruise;
+            self.leg_effort = 0.54;
+            self.leg_time = 0.0;
+        }
+    }
+
+    pub(crate) fn mouth(&self) -> V3 {
+        self.world(0.5, -0.012, self.lateral(0.0))
+    }
+
+    pub(crate) fn bite(&mut self, food: V3) -> bool {
+        if self.leg != Leg::Feeding || self.bite_left > 0.0 || length_squared(self.mouth() - food) > 0.21 * 0.21 {
+            return false;
+        }
+        self.bite_left = 0.23;
+        true
+    }
+
+    pub(crate) fn startle(&mut self, position: Option<(f32, f32)>, b: &SwimBounds) {
+        if self.leg == Leg::Flee {
+            return;
+        }
+        let view_scale = (b.eye.z - self.pos.z) / b.eye.z;
+        let hand_x = position.map_or(0.0, |(x, _)| x) * b.half_w * view_scale;
+        let side = if self.pos.x >= hand_x { 1.0 } else { -1.0 };
+        let depth = (self.pos.z - 1.45).clamp(b.z_lo, b.z_hi).min(self.pos.z);
+        let x = self.pos.x + side * (0.4 + b.half_w * 0.48);
+        self.target = b.fit(v3(x, self.pos.y - 0.22, depth), 0.55);
+        self.leg = Leg::Flee;
+        self.leg_time = 0.0;
+        self.bite_left = 0.0;
+        self.speed = mx(self.speed, 0.88);
     }
 
     fn pick_target(&mut self, rng: &mut Rng, b: &SwimBounds) {
@@ -216,6 +322,20 @@ impl Fish {
             self.target = v3(x, y, z);
             self.leg = Leg::Cruise;
             self.leg_effort = rng.range(0.45, 0.6);
+            return;
+        }
+
+        if let Some(seam) = self.swim_seam.filter(|_| self.leg_count % 3 != 0) {
+            let height_at_depth = |z| b.eye.y + (seam - b.eye.y) * (1.0 - z / b.eye.z);
+            let z = rng.range(-0.15, 0.65);
+            let seam_at_target = height_at_depth(z);
+            let overhead = self.pos.y < height_at_depth(self.pos.z);
+            let destination = if overhead { b.fit(v3(0.0, b.top, z), 0.58).y } else { b.y_lo };
+            let y = lerp(seam_at_target, destination, rng.range(0.48, 0.76));
+            let x = -self.pos.x * 0.32 + rng.range(-0.32, 0.32) * b.half_w;
+            self.target = b.fit(v3(x, y, z), 0.60);
+            self.leg = Leg::Traverse;
+            self.leg_effort = 0.67;
             return;
         }
 
@@ -278,6 +398,7 @@ impl Fish {
 
     pub fn update(&mut self, dt: f32, t: f32, rng: &mut Rng, b: &SwimBounds) {
         self.leg_time += dt;
+        self.bite_left = mx(0.0, self.bite_left - dt);
         let mut to = self.target - self.pos;
         let mut dist = length(to);
 
@@ -301,13 +422,37 @@ impl Fish {
                     self.rest_left = rng.range(3.5, 6.0);
                 }
             }
+            Leg::Greeting => {
+                if dist < 0.24 || self.leg_time > 5.0 {
+                    self.leg = Leg::Gazing;
+                    self.rest_left = 1.8;
+                }
+            }
+            Leg::Feeding => {}
             Leg::Cruise => {
                 if dist < 0.34 || self.leg_time > 22.0 {
                     self.pick_target(rng, b);
                 }
             }
+            Leg::Traverse => {
+                if dist < 0.24 || self.leg_time > 12.0 {
+                    self.pick_target(rng, b);
+                }
+            }
+            Leg::Flee => {
+                if dist < 0.22 || self.leg_time > 1.85 {
+                    self.target = b.fit(v3(self.pos.x * 0.43, 1.25, 0.35), 0.75);
+                    self.leg = Leg::Cruise;
+                    self.leg_effort = 0.56;
+                    self.leg_time = 0.0;
+                }
+            }
         }
         let resting = self.leg == Leg::Resting || self.leg == Leg::Gazing;
+        let fleeing = self.leg == Leg::Flee;
+        let traversing = self.leg == Leg::Traverse;
+        let greeting = self.leg == Leg::Greeting;
+        let feeding = self.leg == Leg::Feeding;
         to = self.target - self.pos;
         dist = length(to);
 
@@ -319,6 +464,14 @@ impl Fish {
         if self.leg == Leg::Approach {
             want_effort = clampf(0.08 + dist * 0.32, 0.08, self.leg_effort);
         }
+        if greeting {
+            want_effort = clampf(0.24 + dist * 0.42, 0.24, 0.75);
+        } else if feeding {
+            want_effort = clampf(0.35 + dist * 0.55, 0.35, 0.95);
+            want_pitch = clampf(to.y.atan2(hl), -1.4, 1.4);
+        } else if traversing {
+            want_pitch = clampf(to.y.atan2(hl), -0.78, 0.78);
+        }
         if self.leg == Leg::Resting {
             // hang side-on, looking around a little
             let look = 0.3 * (t * 0.23).sin() + 0.12 * (t * 0.61).sin();
@@ -327,21 +480,36 @@ impl Fish {
             want_effort = 0.05;
         } else if self.leg == Leg::Gazing {
             // face the eye, turning the head a little from side to side
-            let e = b.eye - self.pos;
+            let mut e = b.eye - self.pos;
+            if self.gaze != V3::ZERO {
+                e += v3(self.gaze.x * b.half_w * 1.25, self.gaze.y * 0.85, 0.0);
+            }
             want_yaw = e.z.atan2(e.x) + 0.2 * (t * 0.8).sin() + 0.06 * (t * 1.9).sin();
-            want_pitch = -0.05 + 0.05 * (t * 0.47).sin();
+            want_pitch = -0.05 + 0.05 * (t * 0.47).sin() + self.gaze.y * 0.2;
             want_effort = 0.05;
+        } else if fleeing {
+            want_effort = lerp(1.14, 0.8, smooth(0.2, 1.7, self.leg_time));
         }
 
         let dyaw = wrap_angle(want_yaw - self.yaw);
-        let max_turn: f32 = if resting { 0.5 } else { 0.6 + 1.1 * self.effort + if dist < 0.9 { 0.8 } else { 0.0 } };
-        let want_rate = clampf(dyaw * 1.8, -max_turn, max_turn);
-        self.yaw_rate += (want_rate - self.yaw_rate) * mn(1.0, dt * 2.5);
+        let max_turn: f32 = if fleeing {
+            6.0
+        } else if feeding {
+            3.5
+        } else if greeting {
+            2.1
+        } else if resting {
+            0.5
+        } else {
+            0.6 + 1.1 * self.effort + if dist < 0.9 { 0.8 } else { 0.0 }
+        };
+        let want_rate = clampf(dyaw * if fleeing { 4.0 } else { 1.8 }, -max_turn, max_turn);
+        self.yaw_rate += (want_rate - self.yaw_rate) * mn(1.0, dt * if fleeing { 8.0 } else { 2.5 });
         self.yaw = wrap_angle(self.yaw + self.yaw_rate * dt);
-        self.pitch += (want_pitch - self.pitch) * mn(1.0, dt * 1.3);
+        self.pitch += (want_pitch - self.pitch) * mn(1.0, dt * if feeding { 4.0 } else { 1.3 });
         self.roll += (clampf(self.yaw_rate * 0.2, -0.28, 0.28) - self.roll) * mn(1.0, dt * 2.0);
         self.bend += (self.yaw_rate - self.bend) * mn(1.0, dt * 4.0);
-        self.effort += (want_effort - self.effort) * mn(1.0, dt * 1.4);
+        self.effort += (want_effort - self.effort) * mn(1.0, dt * if fleeing { 5.0 } else { 1.4 });
 
         self.hz = 0.75 + 1.5 * self.effort;
         self.phase += TAU * self.hz * dt;
@@ -354,8 +522,15 @@ impl Fish {
         }
 
         // every sweep of the tail gives a push, twice per beat
-        let mut want: f32 =
-            if resting { 0.0 } else { (0.12 + 0.8 * self.effort) * (1.0 - 0.55 * mn(1.0, dyaw.abs() / 2.2)) };
+        let mut want: f32 = if fleeing {
+            0.24 + 1.18 * self.effort
+        } else if feeding {
+            0.20 + 1.20 * self.effort
+        } else if resting {
+            0.0
+        } else {
+            (0.12 + 0.8 * self.effort) * (1.0 - 0.55 * mn(1.0, dyaw.abs() / 2.2))
+        };
         want *= 1.0 + 0.22 * (2.0 * self.phase).sin();
         self.speed += (want - self.speed) * mn(1.0, dt * 1.3);
 
@@ -367,6 +542,20 @@ impl Fish {
         self.s = s0 * self.roll.cos() - u0 * self.roll.sin();
 
         self.vel = self.f * self.speed;
+        if fleeing {
+            // Slip back from the glass while the body swings around into the retreat.
+            let retreat = norm(to, self.f) * self.speed;
+            self.vel = lerp3(self.vel, retreat, 1.0 - smooth(0.15, 0.95, self.leg_time));
+        } else if greeting || traversing {
+            // Correct the swimming line as the fish approaches the glass or changes depth.
+            let speed = mn(self.speed, mx(0.18, dist * 1.8));
+            self.vel = lerp3(self.vel, norm(to, self.f) * speed, 0.8);
+        } else if feeding {
+            // Aim the snout at the flake, slowing as the body reaches biting distance.
+            let center = b.fit(self.target - norm(to, self.f) * (0.48 * L), 0.38);
+            let correction = center - self.pos;
+            self.vel = correction * (self.speed / mx(length(correction), 0.32));
+        }
         self.pos += self.vel * dt;
         if resting {
             self.pos += (self.target - self.pos) * mn(1.0, dt * 0.2);
@@ -425,6 +614,15 @@ impl Fish {
 
     fn ray(buf: &mut CellBuffer, cam: &Camera, a: V3, b: V3, bright: f32) {
         Fish::ray3(buf, cam, a, (a + b) * 0.5, b, bright);
+    }
+
+    fn eye_mark(&self, side: f32, dx: f32, dy: f32) -> V3 {
+        let x = EYE_AT.x + dx;
+        let y = EYE_AT.y + dy;
+        let s = 0.5 - x;
+        let h = half_height(s);
+        let z = half_width(s) * (1.0 - (y * y) / (h * h)).sqrt() * side;
+        self.world(x, y, z + self.lateral(s)) + self.s * (side * 0.004)
     }
 
     pub fn draw(&self, buf: &mut CellBuffer, cam: &Camera, time: f32) {
@@ -501,19 +699,23 @@ impl Fish {
 
         // eyes: one sure mark each, the near one wins the depth test
         for side in [-1.0f32, 1.0] {
-            let s = 0.5 - EYE_AT.x;
-            let w = half_width(s);
-            let hh = half_height(s);
-            let y = EYE_AT.y;
-            let z = w * (1.0 - (y * y) / (hh * hh)).sqrt() * side;
-            let mut sp = cam.project(self.world(EYE_AT.x, y, z + self.lateral(s)) + self.s * (side * 0.004));
+            let mut sp = cam.project(self.eye_mark(side, 0.0, 0.0));
             // only when the fish is so small that the eye could fall between cells
             let cols = EYE_R * L * cam.focal * cam.aspect / sp.z;
             if cols > 1.2 {
                 continue;
             }
+            let (eye_x, eye_y) = self.pupil_offset(side);
+            if eye_x != 0.0 || eye_y != 0.0 {
+                sp = cam.project(self.eye_mark(side, eye_x, eye_y));
+            }
             sp.z -= 0.012;
             buf.plot(sp, b'@', EYE_TINT);
+        }
+        if self.bite_left > 0.08 {
+            let mut mouth = cam.project(self.mouth());
+            mouth.z -= 0.035;
+            buf.plot(mouth, b'o', DARK);
         }
 
         let lit: f32 = 0.95;
@@ -606,6 +808,29 @@ impl Fish {
             let pm = self.world(-0.48 - dx * 0.5, y0 + dy * 0.5, self.lateral(0.98 + dx * 0.5 + 0.03));
             let p1 = self.world(-0.48 - dx, y0 + dy, self.lateral(0.98 + dx + 0.08));
             Fish::ray3(buf, cam, p0, pm, p1, lit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_eyes_move_right_when_the_fish_faces_the_viewer() {
+        let mut fish = Fish::new();
+        fish.pos = v3(0.0, 1.2, 2.2);
+        fish.f = v3(0.0, 0.0, 1.0);
+        fish.u = v3(0.0, 1.0, 0.0);
+        fish.s = v3(1.0, 0.0, 0.0);
+        fish.follow_viewer(Some((0.9, 0.0)), 1.0);
+
+        let cam = Camera::default();
+        for side in [-1.0, 1.0] {
+            let (dx, dy) = fish.pupil_offset(side);
+            let centered = cam.project(fish.eye_mark(side, 0.0, 0.0));
+            let looking = cam.project(fish.eye_mark(side, dx, dy));
+            assert!(looking.x > centered.x);
         }
     }
 }

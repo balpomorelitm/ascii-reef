@@ -54,6 +54,8 @@ Source: "..\dist\AsciiReef.scr"; DestDir: "{sys}"; Flags: ignoreversion restartr
 Source: "..\dist\AsciiReef-arm64.scr"; DestDir: "{sys}"; DestName: "AsciiReef.scr"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: IsArm64
 Source: "..\dist\AsciiReef.scr"; DestDir: "{app}"; DestName: "AsciiReef.exe"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: not IsArm64
 Source: "..\dist\AsciiReef-arm64.scr"; DestDir: "{app}"; DestName: "AsciiReef.exe"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: IsArm64
+Source: "..\NOTICE"; DestDir: "{app}"; DestName: "NOTICE.txt"; Flags: ignoreversion
+Source: "..\assets\hand-tracking\LICENSE"; DestDir: "{app}"; DestName: "Hand-Tracking-LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\ASCII Reef wallpaper"; Filename: "{app}\AsciiReef.exe"; Parameters: "/wallpaper"; Comment: "Puts the reef behind your desktop icons"
