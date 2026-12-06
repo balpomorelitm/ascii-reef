@@ -16,6 +16,11 @@ pub struct Settings {
     pub music: bool,
     /// 0..=100
     pub volume: u32,
+    /// silence the ambient loop during the scheduled interval
+    pub quiet_hours: bool,
+    /// minutes since midnight, 0..=1439
+    pub quiet_start: u16,
+    pub quiet_end: u16,
     /// the status line in the top left corner
     pub status_line: bool,
     /// use the webcam for interaction while the screen saver draws
@@ -29,6 +34,10 @@ pub struct Settings {
 
 /// The character size range, in percent.
 pub const CHAR_SIZES: std::ops::RangeInclusive<u32> = 50..=200;
+
+pub const MINUTES_PER_DAY: u16 = 24 * 60;
+const DEFAULT_QUIET_START: u16 = 22 * 60;
+const DEFAULT_QUIET_END: u16 = 8 * 60;
 
 /// The stored value inside CHAR_SIZES.
 pub fn char_size_from(v: u32) -> u32 {
@@ -53,6 +62,9 @@ impl Default for Settings {
         Settings {
             music: true,
             volume: 60,
+            quiet_hours: true,
+            quiet_start: DEFAULT_QUIET_START,
+            quiet_end: DEFAULT_QUIET_END,
             status_line: true,
             camera: false,
             frame_rate: 30,
@@ -79,12 +91,23 @@ fn read_dword(name: PCWSTR) -> Option<u32> {
     r.is_ok().then_some(value)
 }
 
+fn quiet_minute_from(value: u32, default: u16) -> u16 {
+    if value < u32::from(MINUTES_PER_DAY) {
+        value as u16
+    } else {
+        default
+    }
+}
+
 impl Settings {
     pub fn load() -> Settings {
         let d = Settings::default();
         Settings {
             music: read_dword(w!("Music")).map_or(d.music, |v| v != 0),
             volume: read_dword(w!("Volume")).map_or(d.volume, |v| v.min(100)),
+            quiet_hours: read_dword(w!("QuietHours")).map_or(d.quiet_hours, |v| v != 0),
+            quiet_start: read_dword(w!("QuietStart")).map_or(d.quiet_start, |v| quiet_minute_from(v, d.quiet_start)),
+            quiet_end: read_dword(w!("QuietEnd")).map_or(d.quiet_end, |v| quiet_minute_from(v, d.quiet_end)),
             status_line: read_dword(w!("StatusLine")).map_or(d.status_line, |v| v != 0),
             camera: read_dword(w!("Camera")).map_or(d.camera, |v| v != 0),
             frame_rate: read_dword(w!("FrameRate")).map_or(d.frame_rate, frame_rate_from),
@@ -96,6 +119,19 @@ impl Settings {
     /// Volume as the player wants it, 0.0..=1.0.
     pub fn gain(&self) -> f64 {
         self.volume.min(100) as f64 / 100.0
+    }
+
+    /// Whether the local time falls within the quiet interval. The start is inclusive,
+    /// the end is exclusive, and equal times describe an empty interval.
+    pub fn is_quiet_at(&self, minute_of_day: u16) -> bool {
+        if !self.quiet_hours || minute_of_day >= MINUTES_PER_DAY {
+            return false;
+        }
+        if self.quiet_start <= self.quiet_end {
+            (self.quiet_start..self.quiet_end).contains(&minute_of_day)
+        } else {
+            minute_of_day >= self.quiet_start || minute_of_day < self.quiet_end
+        }
     }
 
     pub fn save(&self) -> windows::core::Result<()> {
@@ -117,6 +153,9 @@ impl Settings {
         let values = [
             (w!("Music"), self.music as u32),
             (w!("Volume"), self.volume.min(100)),
+            (w!("QuietHours"), self.quiet_hours as u32),
+            (w!("QuietStart"), u32::from(quiet_minute_from(u32::from(self.quiet_start), DEFAULT_QUIET_START))),
+            (w!("QuietEnd"), u32::from(quiet_minute_from(u32::from(self.quiet_end), DEFAULT_QUIET_END))),
             (w!("StatusLine"), self.status_line as u32),
             (w!("Camera"), self.camera as u32),
             (w!("FrameRate"), frame_rate_from(self.frame_rate)),
@@ -144,6 +183,40 @@ mod tests {
     #[test]
     fn camera_requires_opt_in() {
         assert!(!Settings::default().camera);
+    }
+
+    #[test]
+    fn default_quiet_hours_wrap_midnight() {
+        let settings = Settings::default();
+        assert!(!settings.is_quiet_at(21 * 60 + 59));
+        assert!(settings.is_quiet_at(22 * 60));
+        assert!(settings.is_quiet_at(23 * 60 + 59));
+        assert!(settings.is_quiet_at(0));
+        assert!(settings.is_quiet_at(7 * 60 + 59));
+        assert!(!settings.is_quiet_at(8 * 60));
+        assert!(!settings.is_quiet_at(MINUTES_PER_DAY));
+    }
+
+    #[test]
+    fn same_day_quiet_hours_and_disabled_intervals() {
+        let mut settings = Settings { quiet_start: 12 * 60, quiet_end: 14 * 60, ..Settings::default() };
+        assert!(!settings.is_quiet_at(11 * 60 + 59));
+        assert!(settings.is_quiet_at(12 * 60));
+        assert!(settings.is_quiet_at(13 * 60 + 59));
+        assert!(!settings.is_quiet_at(14 * 60));
+        settings.quiet_hours = false;
+        assert!(!settings.is_quiet_at(12 * 60));
+        settings.quiet_hours = true;
+        settings.quiet_end = settings.quiet_start;
+        assert!((0..MINUTES_PER_DAY).all(|minute| !settings.is_quiet_at(minute)));
+    }
+
+    #[test]
+    fn invalid_registry_minutes_fall_back_to_defaults() {
+        assert_eq!(quiet_minute_from(0, DEFAULT_QUIET_START), 0);
+        assert_eq!(quiet_minute_from(1439, DEFAULT_QUIET_END), 1439);
+        assert_eq!(quiet_minute_from(1440, DEFAULT_QUIET_END), DEFAULT_QUIET_END);
+        assert_eq!(quiet_minute_from(u32::MAX, DEFAULT_QUIET_START), DEFAULT_QUIET_START);
     }
 
     #[test]

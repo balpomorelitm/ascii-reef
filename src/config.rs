@@ -28,7 +28,7 @@ use windows_numerics::Vector2;
 use ascii_reef::gpu::Theme;
 
 use crate::log;
-use crate::settings::{char_size_from, Settings, CHAR_SIZES, FRAME_RATES};
+use crate::settings::{char_size_from, Settings, CHAR_SIZES, FRAME_RATES, MINUTES_PER_DAY};
 
 pub(crate) const CLASS: PCWSTR = w!("AsciiReefSettings");
 
@@ -39,8 +39,12 @@ const TRACK_L: f32 = 180.0;
 const TRACK_R: f32 = 356.0;
 const ROW_TOP: f32 = 66.0;
 const ROW_H: f32 = 36.0;
+const TIME_L: f32 = 156.0;
+const TIME_M: f32 = 288.0;
+const TIME_BUTTON_W: f32 = 28.0;
 /// The option rows, top to bottom.
-const ROWS: [Item; 7] = [Item::Music, Item::Volume, Item::Status, Item::Rate, Item::Colors, Item::Size, Item::Camera];
+const ROWS: [Item; 8] =
+    [Item::Music, Item::Volume, Item::QuietHours, Item::Status, Item::Rate, Item::Colors, Item::Size, Item::Camera];
 const H: f32 = ROW_TOP + ROW_H * ROWS.len() as f32 + 72.0;
 
 // Catppuccin Mocha, with the clownfish's orange as the accent
@@ -61,6 +65,9 @@ const ACCENT_DOWN: u32 = 0xe66c10;
 enum Item {
     Music,
     Volume,
+    QuietHours,
+    QuietStart,
+    QuietEnd,
     Status,
     Rate,
     Colors,
@@ -69,8 +76,19 @@ enum Item {
     Done,
 }
 
-const ORDER: [Item; 8] =
-    [Item::Music, Item::Volume, Item::Status, Item::Rate, Item::Colors, Item::Size, Item::Camera, Item::Done];
+const ORDER: [Item; 11] = [
+    Item::Music,
+    Item::Volume,
+    Item::QuietHours,
+    Item::QuietStart,
+    Item::QuietEnd,
+    Item::Status,
+    Item::Rate,
+    Item::Colors,
+    Item::Size,
+    Item::Camera,
+    Item::Done,
+];
 
 fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: l, top: t, right: r, bottom: b }
@@ -97,8 +115,18 @@ fn row(item: Item) -> D2D_RECT_F {
     if item == Item::Done {
         return rect(W - PAD - 92.0, H - 22.0 - 34.0, W - PAD, H - 22.0);
     }
-    let k = ROWS.iter().position(|&i| i == item).unwrap_or(0) as f32;
-    rect(16.0, ROW_TOP + ROW_H * k, W - 16.0, ROW_TOP + ROW_H * (k + 1.0))
+    let slot = match item {
+        Item::QuietStart | Item::QuietEnd => Item::QuietHours,
+        _ => item,
+    };
+    let k = ROWS.iter().position(|&i| i == slot).unwrap_or(0) as f32;
+    let (l, r) = match item {
+        Item::QuietHours => (16.0, TIME_L),
+        Item::QuietStart => (TIME_L, TIME_M),
+        Item::QuietEnd => (TIME_M, W - 16.0),
+        _ => (16.0, W - 16.0),
+    };
+    rect(l, ROW_TOP + ROW_H * k, r, ROW_TOP + ROW_H * (k + 1.0))
 }
 
 /// Segment `i` of `n` in a choice row; `segment(item, 0, 1)` is the whole control.
@@ -107,6 +135,17 @@ fn segment(item: Item, i: usize, n: usize) -> D2D_RECT_F {
     let w = (W - PAD - TRACK_L) / n as f32;
     let l = TRACK_L + w * i as f32;
     rect(l, y - 13.0, l + w, y + 13.0)
+}
+
+fn time_stepper(item: Item) -> D2D_RECT_F {
+    let r = row(item);
+    rect(r.left + 4.0, r.top + 2.0, r.right - 4.0, r.bottom - 2.0)
+}
+
+fn time_button(item: Item, i: usize) -> D2D_RECT_F {
+    let r = time_stepper(item);
+    let l = if i == 0 { r.left } else { r.right - TIME_BUTTON_W };
+    rect(l, r.top, l + TIME_BUTTON_W, r.bottom)
 }
 
 fn mid(r: &D2D_RECT_F) -> f32 {
@@ -202,7 +241,11 @@ thread_local! {
 
 impl Ui {
     fn enabled(&self, item: Item) -> bool {
-        item != Item::Volume || self.s.music
+        match item {
+            Item::Volume => self.s.music,
+            Item::QuietStart | Item::QuietEnd => self.s.quiet_hours,
+            _ => true,
+        }
     }
 
     fn to_dip(&self, lp: LPARAM) -> (f32, f32) {
@@ -293,6 +336,10 @@ impl Ui {
 
     fn choose(&mut self, item: Item, i: usize) {
         match item {
+            Item::QuietStart | Item::QuietEnd => {
+                let step = Ui::time_step();
+                self.adjust_quiet_time(item, if i == 0 { -step } else { step });
+            }
             Item::Rate => {
                 let r = FRAME_RATES[i.min(FRAME_RATES.len() - 1)];
                 if r != self.s.frame_rate {
@@ -312,14 +359,39 @@ impl Ui {
     }
 
     fn segment_at(&self, item: Item, x: f32, y: f32) -> Option<usize> {
+        if matches!(item, Item::QuietStart | Item::QuietEnd) {
+            return (0..2).find(|&i| inside(&time_button(item, i), x, y));
+        }
         let (_, n) = self.choice(item);
         (0..n).find(|&i| inside(&segment(item, i, n), x, y))
+    }
+
+    fn time_step() -> i32 {
+        if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
+            1
+        } else {
+            15
+        }
+    }
+
+    fn adjust_quiet_time(&mut self, item: Item, minutes: i32) {
+        let time = match item {
+            Item::QuietStart => &mut self.s.quiet_start,
+            Item::QuietEnd => &mut self.s.quiet_end,
+            _ => return,
+        };
+        *time = (i32::from(*time) + minutes).rem_euclid(i32::from(MINUTES_PER_DAY)) as u16;
+        self.save();
     }
 
     fn activate(&mut self, item: Item) -> After {
         match item {
             Item::Music => {
                 self.s.music = !self.s.music;
+                self.save();
+            }
+            Item::QuietHours => {
+                self.s.quiet_hours = !self.s.quiet_hours;
                 self.save();
             }
             Item::Status => {
@@ -335,7 +407,7 @@ impl Ui {
                 self.choose(item, (i + 1) % n);
             }
             Item::Done => return After::Close,
-            Item::Volume | Item::Size => {}
+            Item::Volume | Item::Size | Item::QuietStart | Item::QuietEnd => {}
         }
         After::Nothing
     }
@@ -362,6 +434,7 @@ impl Ui {
         let (small, page) = Ui::steps(item);
         let (chosen, choices) = self.choice(item);
         let on_choice = choices > 0;
+        let on_time = matches!(item, Item::QuietStart | Item::QuietEnd) && self.enabled(item);
         match vk {
             VK_TAB => {
                 let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -369,6 +442,10 @@ impl Ui {
             }
             VK_UP => self.move_focus(-1),
             VK_DOWN => self.move_focus(1),
+            VK_LEFT if on_time => self.adjust_quiet_time(item, -Ui::time_step()),
+            VK_RIGHT if on_time => self.adjust_quiet_time(item, Ui::time_step()),
+            VK_NEXT if on_time => self.adjust_quiet_time(item, -60),
+            VK_PRIOR if on_time => self.adjust_quiet_time(item, 60),
             VK_LEFT if on_slider => self.set_slider(item, v - small),
             VK_RIGHT if on_slider => self.set_slider(item, v + small),
             VK_NEXT if on_slider => self.set_slider(item, v - page),
@@ -487,6 +564,7 @@ impl Ui {
         // checkboxes
         for (item, label, on) in [
             (Item::Music, "Play ambient music", self.s.music),
+            (Item::QuietHours, "Quiet hours", self.s.quiet_hours),
             (Item::Status, "Show the status line", self.s.status_line),
             (Item::Camera, "Use the camera to react to movement", self.s.camera),
         ] {
@@ -517,10 +595,36 @@ impl Ui {
                 fill(b, 4.0, rgb(SURFACE0));
                 stroke(b, 4.0, rgb(if hot { OVERLAY1 } else { SURFACE2 }), 1.5);
             }
-            let label_bottom = if item == Item::Camera { y + 2.0 } else { r.bottom };
-            text(label, &f.body, rect(PAD + 30.0, r.top, W - PAD, label_bottom), rgb(TEXT));
-            if item == Item::Camera {
-                text("Video stays on this PC", &f.small, rect(PAD + 30.0, y + 2.0, W - PAD, r.bottom), rgb(SUBTEXT));
+            let subtext = match item {
+                Item::QuietHours => Some("Local time"),
+                Item::Camera => Some("Video stays on this PC"),
+                _ => None,
+            };
+            let bottom = if subtext.is_some() { y + 2.0 } else { r.bottom };
+            text(label, &f.body, rect(PAD + 30.0, r.top, r.right - 8.0, bottom), rgb(TEXT));
+            if let Some(subtext) = subtext {
+                text(subtext, &f.small, rect(PAD + 30.0, y + 2.0, r.right - 8.0, r.bottom), rgb(SUBTEXT));
+            }
+        }
+
+        // Quiet hours use 24-hour local time.
+        for (item, label, minutes) in
+            [(Item::QuietStart, "From", self.s.quiet_start), (Item::QuietEnd, "Until", self.s.quiet_end)]
+        {
+            let r = time_stepper(item);
+            let on = self.enabled(item);
+            let left = r.left + TIME_BUTTON_W;
+            let right = r.right - TIME_BUTTON_W;
+            let time = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+            fill(r, 6.0, rgb(SURFACE0));
+            text(label, &f.choice, rect(left, r.top, right, r.top + 15.0), rgb(if on { SUBTEXT } else { OVERLAY1 }));
+            text(&time, &f.button, rect(left, r.top + 14.0, right, r.bottom), rgb(if on { TEXT } else { OVERLAY1 }));
+            for (i, label) in ["\u{2212}", "+"].into_iter().enumerate() {
+                let b = time_button(item, i);
+                if on && self.hover == Some(item) && self.hover_segment == Some(i) {
+                    fill(rect(b.left + 2.0, b.top + 2.0, b.right - 2.0, b.bottom - 2.0), 4.0, rgb(SURFACE1));
+                }
+                text(label, &f.button, b, rgb(if on { TEXT } else { OVERLAY1 }));
             }
         }
 
@@ -613,6 +717,13 @@ impl Ui {
                 &f.small,
                 rect(PAD, r.top, r.left - 8.0, r.bottom),
                 rgb(RED),
+            );
+        } else if matches!(self.focus, Item::QuietStart | Item::QuietEnd) {
+            text(
+                "Arrows 15 min \u{b7} Shift 1 min \u{b7} Page keys 1 h",
+                &f.small,
+                rect(PAD, r.top, r.left - 8.0, r.bottom),
+                rgb(SUBTEXT),
             );
         } else {
             let v = format!("Version {}", ascii_reef::VERSION);

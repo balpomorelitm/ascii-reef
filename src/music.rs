@@ -214,6 +214,11 @@ impl Music {
         unsafe { self.engine.GetCurrentTime() }
     }
 
+    /// Mute immediately and release the player when quiet hours begin.
+    pub fn stop_now(self) {
+        let _ = unsafe { self.engine.SetVolume(0.0) };
+    }
+
     /// Bring the volume down over `secs` (blocking), then stop.
     pub fn fade_out(mut self, secs: f64) {
         if self.is_playing() && self.volume > 0.0 {

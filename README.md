@@ -38,6 +38,7 @@ Open **Settings → Personalization → Lock screen** and click **Screen saver**
 
 - **Play ambient music.** On by default. The small preview box never plays it.
 - **Volume.**
+- **Quiet hours.** On by default from 22:00 until 08:00. Edit **From** and **Until** to change the quiet period. Hold Shift to adjust by one minute. The music stops at the start time and can resume at the end time, even if the saver is still running. The schedule follows the Windows clock and can cross midnight. Equal times make the quiet period empty.
 - **Show the status line.** That's the `tail 1.3 Hz   speed 0.46   chars 3995` readout in the top left corner.
 - **Frame rate.** 30 frames per second by default, or 60 for smoother motion at the cost of more power. The fish moves at the same speed either way. The preview box stays at 30.
 - **Colors.** The reef's own colors, or the whole picture in one phosphor color (green, amber or white) like an old terminal.

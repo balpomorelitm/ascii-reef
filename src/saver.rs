@@ -28,6 +28,7 @@ use windows::Win32::System::Power::{
     GetSystemPowerStatus, RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
     POWERBROADCAST_SETTING, SYSTEM_POWER_STATUS,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE};
 use windows::Win32::System::Threading::{
     CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
@@ -255,6 +256,11 @@ fn on_battery_now() -> bool {
     unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.ACLineStatus == 0
 }
 
+fn local_minute() -> u16 {
+    let time = unsafe { GetLocalTime() };
+    time.wHour * 60 + time.wMinute
+}
+
 /// Frame times on a fixed grid of 1/fps seconds. A frame moves the scene by
 /// the grid slots that passed since the last one, counted to the nearest
 /// slot: exactly one on a frame that's on time, timer jitter or not, so the
@@ -455,7 +461,7 @@ struct App {
     settings: Settings,
     camera: Option<Camera>,
     music: Option<Music>,
-    music_wanted: bool,
+    music_attempted: bool,
     /// true when `ASCIIREEF_BATTERY` decides, so the power source isn't watched
     battery_forced: bool,
     power: Vec<HPOWERNOTIFY>,
@@ -871,12 +877,36 @@ impl App {
         true
     }
 
-    fn start_music_if_wanted(&mut self) {
-        if !self.music_wanted || self.music.is_some() {
-            return;
+    fn update_music_permission(&mut self, battery: bool) -> bool {
+        // The small preview and the live wallpaper are always silent.
+        if !self.settings.music || !matches!(self.mode, Mode::Full | Mode::Window) {
+            return false;
         }
-        self.music_wanted = false;
-        self.music = Music::start(self.settings.gain(), random_u64(0x6d_75_73_69_63));
+        let quiet = self.settings.quiet_hours && self.settings.is_quiet_at(local_minute());
+        if !quiet && !battery {
+            return true;
+        }
+        if let Some(music) = self.music.take() {
+            if quiet {
+                log::info("music: quiet hours started");
+                music.stop_now();
+            } else {
+                music.fade_out(0.4);
+            }
+        }
+        // Start once when music is next allowed, even if an earlier start failed.
+        self.music_attempted = false;
+        false
+    }
+
+    fn tick_music(&mut self) {
+        if !self.music_attempted {
+            self.music_attempted = true;
+            self.music = Music::start(self.settings.gain(), random_u64(0x6d_75_73_69_63));
+        }
+        if let Some(music) = &mut self.music {
+            music.tick();
+        }
     }
 
     /// Build the device and every swap chain again after a device loss.
@@ -998,8 +1028,7 @@ pub fn run(mode: Mode) -> i32 {
         settings,
         camera: None,
         music: None,
-        // a wallpaper that plays music all day would be too much
-        music_wanted: settings.music && matches!(mode, Mode::Full | Mode::Window),
+        music_attempted: false,
         battery_forced: battery_forced.is_some(),
         power: Vec::new(),
         seeds: 0,
@@ -1096,13 +1125,6 @@ pub fn run(mode: Mode) -> i32 {
         }
         if battery != FLAGS.with(|f| f.on_battery.get()) {
             battery = !battery;
-            if battery {
-                if let Some(m) = app.music.take() {
-                    m.fade_out(0.4);
-                    // again when the power comes back
-                    app.music_wanted = true;
-                }
-            }
             pacer = Pacer::new(frame_rate(app.settings.frame_rate, preview, battery), Instant::now());
             log::info(format!(
                 "{}: {} frames per second",
@@ -1138,6 +1160,8 @@ pub fn run(mode: Mode) -> i32 {
             continue;
         }
         let slots = pacer.frame(now);
+        // Playback can outlive rendering while the monitors are asleep.
+        let music_allowed = app.update_music_permission(battery);
         if FLAGS.with(|f| f.display_off.get()) {
             drop(app.camera.take());
             camera_attempted = false;
@@ -1154,11 +1178,8 @@ pub fn run(mode: Mode) -> i32 {
             camera_attempted = true;
             app.camera = Camera::start();
         }
-        if !battery {
-            app.start_music_if_wanted();
-        }
-        if let Some(m) = &mut app.music {
-            m.tick();
+        if music_allowed {
+            app.tick_music();
         }
     }
 
