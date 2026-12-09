@@ -4,6 +4,7 @@
 //!   reef-render [--size 1512x982] [--scale 2] [--times 5,12,30] [--seed 7]
 //!               [--out frame.png] [--text] [--no-hud] [--debug] [--warp]
 //!               [--theme reef|green|amber|white] [--char-size 50..200]
+//!               [--seam Y]  (stacked displays, Y is the top of the lower display)
 //!   reef-render --size 1920x1080 --scale 1 --video 2,30,30 | ffmpeg -f rawvideo -pix_fmt bgra ...
 
 use std::io::Write;
@@ -11,7 +12,7 @@ use std::process::exit;
 use std::time::Instant;
 
 use ascii_reef::core::PI;
-use ascii_reef::gpu::{Gpu, Grid, Offscreen, Theme};
+use ascii_reef::gpu::{shared_cell_width, Gpu, Grid, Offscreen, Theme};
 use ascii_reef::ReefScene;
 
 fn fail(msg: &str) -> ! {
@@ -48,6 +49,7 @@ fn main() {
     let mut video: Option<(f64, f64, f64)> = None;
     let mut theme = Theme::Reef;
     let mut char_size = 100u32;
+    let mut seam: Option<u32> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -62,6 +64,7 @@ fn main() {
                 }
             }
             "--scale" => scale = value().parse().unwrap_or(2.0),
+            "--seam" => seam = Some(value().parse().unwrap_or_else(|_| fail("--seam takes a vertical pixel position"))),
             "--times" => times = value().split(',').filter_map(|s| s.parse().ok()).collect(),
             "--seed" => seed = value().parse().unwrap_or(7),
             "--out" => out = value(),
@@ -105,8 +108,22 @@ fn main() {
     let pw = (width as f64 * scale) as u32;
     let ph = (height as f64 * scale) as u32;
     let mut grid = Grid::new();
-    grid.layout(&gpu, pw, ph, scale, char_size as f64 / 100.0).unwrap_or_else(|e| fail(&format!("layout failed: {e}")));
-    let mut scene = ReefScene::new(grid.cols, grid.rows, grid.cell_aspect(), seed);
+    let size = char_size as f64 / 100.0;
+    let mut scene = if let Some(y) = seam {
+        if y == 0 || y >= height {
+            fail("--seam must fall inside the canvas");
+        }
+        let seam_px = (y as f64 * scale).round() as u32;
+        if seam_px == 0 || seam_px >= ph {
+            fail("--seam must fall inside the scaled canvas");
+        }
+        let cell = shared_cell_width(pw, ph, pw, ph - seam_px, scale, size);
+        grid.layout_canvas(&gpu, pw, ph, cell).unwrap_or_else(|e| fail(&format!("layout failed: {e}")));
+        ReefScene::new_spanning(grid.cols, grid.rows, grid.cell_aspect(), seed, grid.row_at(seam_px as i32))
+    } else {
+        grid.layout(&gpu, pw, ph, scale, size).unwrap_or_else(|e| fail(&format!("layout failed: {e}")));
+        ReefScene::new(grid.cols, grid.rows, grid.cell_aspect(), seed)
+    };
     scene.show_hud = hud;
     eprintln!(
         "grid {}x{}, cell {}x{} px, font {}, {} ({})",

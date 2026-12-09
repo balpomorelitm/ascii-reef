@@ -287,6 +287,13 @@ pub fn cell_width(w: u32, h: u32, scale: f64, size: f64) -> u32 {
     ((cw_pt * s * size).round() as u32).max(least)
 }
 
+/// Match the reference monitor's character size while bounding the total shared grid.
+pub fn shared_cell_width(w: u32, h: u32, reference_w: u32, reference_h: u32, scale: f64, size: f64) -> u32 {
+    const MAX_CANVAS_CELLS: f64 = 180_000.0;
+    let limit = ((f64::from(w) * f64::from(h) / (2.0 * MAX_CANVAS_CELLS)).sqrt().ceil()) as u32;
+    cell_width(reference_w, reference_h, scale, size).max(limit)
+}
+
 /// The rectangle of the canvas to draw in a window, in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewport {

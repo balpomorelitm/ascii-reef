@@ -14,6 +14,8 @@ A Windows port of [ASCII Reef](https://github.com/a0s/ascii-reef), the macOS scr
 
 Nothing in it is a video. The fish and the anemone are simulated every frame, drawn into a grid of character cells and put on screen with Direct3D 11, so the fish never swims the same way twice. Now and then it comes right up to the glass, looks at you for a few seconds and swims back. In full screen, adjacent displays share a reef and one fish can swim from one screen to the next. With stacked displays, the reef is rooted on the lower screen and a few strands reach into the upper one.
 
+A violet-tipped sea slug grazes between two mossy rocks beside the anemone. A smaller, pink-tipped visitor leaves its shelter for a 20–40 second walk, then spends one to three minutes in cover. Look for the tips of their backs as they pass behind a stone.
+
 <p align="center">
   <img src="docs/screenshot.png" width="820" alt="The fish close to the screen, side on, in front of the anemone">
 </p>
@@ -117,6 +119,8 @@ That leaves `AsciiReef.scr` (x64), `AsciiReef-arm64.scr` and `AsciiReef-Setup-1.
 | `cargo run --release --bin reef-render -- --out frame.png` | one frame as a PNG. `--text` prints it as text, and `--video start,seconds,fps` streams raw frames for ffmpeg. `--theme green` and `--char-size 150` match the options |
 | `cargo test` | the unit tests |
 | `parity\run.ps1` | checks the simulation against the original Swift code in `parity/swift`, frame by frame (needs Swift for Windows) |
+
+To reproduce the two-monitor sea slug preview, pass `--size 3840x3600 --scale 1 --seam 1440 --char-size 75 --seed 88 --no-hud --video 92.5,30,24` to `reef-render`. The seam marks the top edge of the lower display.
 
 Every push runs `cargo fmt --check`, `cargo clippy` and `cargo test` on GitHub. The parity check needs Swift, so it only runs locally.
 

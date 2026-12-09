@@ -10,6 +10,7 @@ pub mod cellbuffer;
 pub mod core;
 pub mod fish;
 pub mod scene;
+mod seabed;
 
 #[cfg(windows)]
 pub mod atlas;

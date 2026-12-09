@@ -5,6 +5,7 @@ use crate::anemone::{self, Anemone};
 use crate::cellbuffer::{mat, rim_glyph, stroke_glyph, CellBuffer};
 use crate::core::*;
 use crate::fish::{self, Fish, SwimBounds};
+use crate::seabed::Seabed;
 
 const FOOD_DEPTH: f32 = 0.65;
 
@@ -81,6 +82,7 @@ pub struct ReefScene {
     food: Vec<Food>,
     corals: Vec<Coral>,
     kelp: Vec<Kelp>,
+    seabed: Seabed,
     next_burst: f32,
     acc: f32,
     vis_w: f32,
@@ -209,6 +211,7 @@ impl ReefScene {
             food: Vec::new(),
             corals,
             kelp,
+            seabed: Seabed::new(vis_w, seed),
             next_burst: 5.0,
             acc: 0.0,
             vis_w,
@@ -360,6 +363,7 @@ impl ReefScene {
         }
         self.update_food(h);
         self.anemone.step(time, &self.fish);
+        self.seabed.step(h);
 
         let (vis_w, top_y) = (self.vis_w, self.top_y);
         for s in self.snow.iter_mut() {
@@ -416,6 +420,7 @@ impl ReefScene {
         self.cam.pos.y = 0.45 + 0.03 * (self.time * 0.037).sin();
 
         self.buf.clear();
+        self.seabed.draw(&mut self.buf, &self.cam, self.time);
         self.anemone.draw(&mut self.buf, &self.cam);
         self.fish.draw(&mut self.buf, &self.cam, self.time);
         self.draw_corals();

@@ -40,7 +40,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use ascii_reef::gpu::{cell_width, Gpu, Grid, Viewport, WindowTarget};
+use ascii_reef::gpu::{shared_cell_width, Gpu, Grid, Viewport, WindowTarget};
 use ascii_reef::ReefScene;
 
 use crate::camera::{Camera, Interaction};
@@ -68,8 +68,6 @@ const BATTERY_FPS: u32 = 15;
 /// slots: a frame that takes a quarter second still moves in real time, with
 /// room to spare for the rounding.
 const MAX_CATCH_UP: f64 = 0.3;
-/// Limit the rasterization work for unusually large or offset multi-monitor canvases.
-const MAX_CANVAS_CELLS: f64 = 180_000.0;
 
 /// What the window procedure tells the loop.
 struct Flags {
@@ -428,8 +426,7 @@ impl CanvasLayout {
     fn cell_width(self, size: f64) -> u32 {
         let (w, h) = self.dimensions();
         let (rw, rh) = (self.reference.right - self.reference.left, self.reference.bottom - self.reference.top);
-        let limit = ((f64::from(w) * f64::from(h) / (2.0 * MAX_CANVAS_CELLS)).sqrt().ceil()) as u32;
-        cell_width(rw as u32, rh as u32, 1.0, size).max(limit)
+        shared_cell_width(w, h, rw as u32, rh as u32, 1.0, size)
     }
 
     fn crop(self, screen: RECT, w: u32, h: u32) -> Viewport {
